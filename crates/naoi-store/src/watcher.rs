@@ -152,7 +152,7 @@ impl WorkspaceWatcher {
             let canonical_root = root_path.clone();
             let raw_root = raw_root.clone();
 
-            thread::spawn(move || {
+            thread::Builder::new().name("naoi-watcher".into()).spawn(move || {
                 let mut pending_paths: BTreeSet<String> = BTreeSet::new();
                 let mut last_event_at: Option<Instant> = None;
                 let poll_interval = Duration::from_millis(25).min(debounce.max(Duration::from_millis(5)));
@@ -231,6 +231,7 @@ impl WorkspaceWatcher {
                     }
                 }
             })
+            .context("failed to start the folder watcher thread")?
         };
 
         Ok(Self {

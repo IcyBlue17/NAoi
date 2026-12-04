@@ -4219,6 +4219,7 @@ impl NaoiApp {
                 Err(err) => self.status_notice = Some(err),
             },
             RemoteMsg::SnapshotsChanged => self.refresh_timeline(),
+            RemoteMsg::JobFailed(err) => self.status_notice = Some(err),
             RemoteMsg::ImageSaved {
                 article_rel,
                 offset,
