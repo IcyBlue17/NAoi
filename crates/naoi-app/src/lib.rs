@@ -1985,7 +1985,7 @@ mod tests {
             let mut expected = vec!["文件", "编辑", "搜索", "视图", "版本", "帮助"];
             if cfg!(target_os = "macos") {
                 expected.insert(0, "NAoi");
-                expected.insert(5, "窗口");
+                expected.insert(6, "窗口");
             }
             assert_eq!(menu_names(&menus), expected);
 
