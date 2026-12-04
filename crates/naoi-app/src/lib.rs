@@ -2413,10 +2413,14 @@ mod tests {
             assert!(window.try_find("remote-dropped-bar").is_none());
         })
         .unwrap();
-        assert!(cx.update(|cx| app.read(cx).selected_folder().is_none()));
+        // Closing the bar keeps the article open. The pasted image left unsaved edits, so the
+        // menu action keeps the buffer too.
+        assert!(cx.update(|cx| app.read(cx).selected_folder().is_some()));
+        cx.update(|cx| app.update(cx, |this, cx| this.disconnect_remote(cx)));
+        assert!(cx.update(|cx| app.read(cx).selected_folder().is_some()));
         assert!(!cx.update(|cx| app.read(cx).is_remote_connected()));
         let state = naoi_store::AppState::load(&dirs).unwrap();
-        assert!(state.last_remote.is_none());
+        assert!(state.last_remote.is_some());
         let _ = seen;
     }
 
@@ -2584,5 +2588,144 @@ mod tests {
                 && !a.timeline_sections().is_empty()
         });
         cx.update(|cx| app.update(cx, |this, cx| this.disconnect_remote(cx)));
+    }
+
+    /// Opens a remote folder with one article and drops the connection.
+    fn dropped_remote_with_edit(
+        cx: &mut TestAppContext,
+    ) -> (
+        WindowHandle<Root>,
+        Entity<NaoiApp>,
+        tempfile::TempDir,
+        Vec<tempfile::TempDir>,
+    ) {
+        let blog = tempfile::tempdir().unwrap();
+        let remote_data = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("a.md"), "---\ntitle: A\n---\nbody\n").unwrap();
+        let slot: SharedTransport = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let connector = loopback_connector(remote_data.path(), Arc::clone(&slot), seen);
+        let (handle, app) =
+            open_remote_test_window(cx, AppDirs::from_base(local_data.path()), connector);
+        connect_remote_and_wait(cx, handle, &app, blog.path());
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| this.open_article("a.md", Some(window), cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "article", |a, _| {
+            a.current_article_rel_path() == Some("a.md")
+        });
+        slot.lock().unwrap().as_ref().unwrap().cut();
+        pump(cx, handle, &app, "drop", |a, _| a.is_remote_dropped());
+        // Edit while disconnected; the autosave path must keep the text.
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "offline edit\n", cx);
+                });
+                this.flush_current_article_save(cx);
+            });
+        })
+        .unwrap();
+        (handle, app, blog, vec![remote_data, local_data])
+    }
+
+    #[gpui_kit::test]
+    fn remote_reconnect_writes_back_buffer_and_close_keeps_it(cx: &mut TestAppContext) {
+        let (handle, app, blog, _keep) = dropped_remote_with_edit(cx);
+        // Closing the bar does not discard the buffer.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("remote-dropped-close-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("remote-dropped-bar").is_none());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(app.read(cx).editor().read(cx).text().contains("offline edit"));
+            assert!(app.read(cx).selected_folder().is_some());
+        });
+        assert!(
+            !fs::read_to_string(blog.path().join("a.md"))
+                .unwrap()
+                .contains("offline edit")
+        );
+
+        cx.update(|cx| app.update(cx, |this, cx| this.reconnect_remote(cx)));
+        pump(cx, handle, &app, "buffer written back", |a, _| {
+            a.is_remote_connected()
+                && fs::read_to_string(blog.path().join("a.md"))
+                    .unwrap()
+                    .contains("offline edit")
+        });
+        assert!(!cx.update(|cx| app.read(cx).has_external_conflict()));
+    }
+
+    #[gpui_kit::test]
+    fn remote_reconnect_with_remote_change_shows_conflict_bar(cx: &mut TestAppContext) {
+        let (handle, app, blog, _keep) = dropped_remote_with_edit(cx);
+        let theirs = "---\ntitle: A\n---\nchanged remotely\n";
+        fs::write(blog.path().join("a.md"), theirs).unwrap();
+        cx.update(|cx| app.update(cx, |this, cx| this.reconnect_remote(cx)));
+        pump(cx, handle, &app, "conflict bar", |a, _| a.has_external_conflict());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("conflict-bar").visible());
+            assert!(app.read(cx).editor().read(cx).text().contains("offline edit"));
+        })
+        .unwrap();
+        // Neither side was overwritten yet.
+        assert_eq!(fs::read_to_string(blog.path().join("a.md")).unwrap(), theirs);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("conflict-keep-btn", cx);
+        })
+        .unwrap();
+        pump(cx, handle, &app, "local text written", |_, _| {
+            fs::read_to_string(blog.path().join("a.md"))
+                .unwrap()
+                .contains("offline edit")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remote_saves_keep_inferred_date_and_do_not_rescan_each_time(cx: &mut TestAppContext) {
+        let blog = tempfile::tempdir().unwrap();
+        let remote_data = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("nodate.md"), "no front matter\n").unwrap();
+        let slot: SharedTransport = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let connector = loopback_connector(remote_data.path(), slot, seen);
+        let (handle, app) =
+            open_remote_test_window(cx, AppDirs::from_base(local_data.path()), connector);
+        connect_remote_and_wait(cx, handle, &app, blog.path());
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| this.open_article("nodate.md", Some(window), cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "article", |a, _| {
+            a.current_article_rel_path() == Some("nodate.md")
+        });
+        let before = cx.update(|cx| app.read(cx).current_meta_date());
+        assert!(before.is_some());
+        thread::sleep(Duration::from_millis(1100));
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "more\n", cx);
+                });
+                this.flush_current_article_save(cx);
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "saved", |_, _| {
+            fs::read_to_string(blog.path().join("nodate.md"))
+                .unwrap()
+                .contains("more")
+        });
+        assert_eq!(cx.update(|cx| app.read(cx).current_meta_date()), before);
     }
 }

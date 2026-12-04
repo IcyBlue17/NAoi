@@ -437,6 +437,8 @@ pub struct NaoiApp {
     connect_dialog: ConnectDialogState,
     connector: Connector,
     remote_dropped: bool,
+    dropped_dismissed: bool,
+    remote_disk_content: Option<String>,
     pending_open_rel: Option<String>,
     pending_caret: Option<(String, usize, f32)>,
     connect_dialog_fill: Option<(String, String)>,
@@ -638,6 +640,8 @@ impl NaoiApp {
             connect_dialog,
             connector,
             remote_dropped: false,
+            dropped_dismissed: false,
+            remote_disk_content: None,
             pending_open_rel: None,
             pending_caret: None,
             connect_dialog_fill: None,
@@ -1355,6 +1359,9 @@ impl NaoiApp {
             .set_open_file(Some(&conflict.rel_path), Some(&conflict.new_disk_content));
 
         self.current_meta = Some(meta.clone());
+        if self.backend.is_remote() {
+            self.remote_disk_content = Some(conflict.new_disk_content.clone());
+        }
         self.clean_disk_content = Some(conflict.new_disk_content.clone());
         self.has_unsaved_edits = false;
         self.saving = false;
@@ -1415,6 +1422,16 @@ impl NaoiApp {
 
         let content = self.editor.read(cx).text();
         let abs_path = folder.join(&rel);
+
+        if let Some(remote) = self.backend.remote()
+            && !remote.is_connected()
+        {
+            // Keep the buffer; it is written after reconnecting.
+            self.has_unsaved_edits = true;
+            self.saving = false;
+            cx.notify();
+            return;
+        }
 
         if self.backend.is_remote() {
             // The write runs on the worker thread; failures come back as `SaveFailed`.
@@ -1497,8 +1514,18 @@ impl NaoiApp {
             .as_ref()
             .and_then(|i| i.articles.iter().find(|a| a.rel_path == rel))
             .map(|a| a.modified_epoch_secs);
-        let mtime = if fresh { None } else { from_index }.unwrap_or_else(current_epoch_secs);
-        compute_article_meta_at(abs_path, content, Some(mtime))
+        let mtime = from_index.unwrap_or_else(current_epoch_secs);
+        let mut meta = compute_article_meta_at(abs_path, content, Some(mtime));
+        // After a save keep the inferred date, so saving does not change it every time.
+        if fresh
+            && self.current_article_rel_path.as_deref() == Some(rel)
+            && let Some(old) = self.current_meta.as_ref()
+            && old.date_source == Some(DateSource::ModifiedTime)
+            && meta.date_source == Some(DateSource::ModifiedTime)
+        {
+            meta.date = old.date.clone();
+        }
+        meta
     }
 
     pub fn flush_all_on_exit(&mut self, cx: &mut Context<Self>) {
@@ -2112,6 +2139,9 @@ impl NaoiApp {
                     self.backend
                         .set_open_file(Some(&norm), Some(&new_disk_content));
                     self.current_meta = Some(meta);
+                    if self.backend.is_remote() {
+                        self.remote_disk_content = Some(new_disk_content.clone());
+                    }
                     self.clean_disk_content = Some(new_disk_content.clone());
                     self.has_unsaved_edits = false;
                     self.saving = false;
@@ -3725,6 +3755,11 @@ impl NaoiApp {
         self.backend.remote().is_some_and(RemoteBackend::is_connected)
     }
 
+    /// Date of the open article as shown in the front matter card.
+    pub fn current_meta_date(&self) -> Option<String> {
+        self.current_meta.as_ref().and_then(|m| m.date.clone())
+    }
+
     pub fn is_remote_dropped(&self) -> bool {
         self.remote_dropped
     }
@@ -3886,7 +3921,15 @@ impl NaoiApp {
             }
         };
 
-        self.flush_before_folder_switch(cx);
+        let resume = self
+            .backend
+            .remote()
+            .is_some_and(|r| r.target() == pending.target && r.folder_text() == pending.folder)
+            && self.current_article_rel_path.is_some()
+            && self.selected_folder.as_deref() == Some(Path::new(&connected.root));
+        if !resume {
+            self.flush_before_folder_switch(cx);
+        }
         self.backend_generation += 1;
         let host = RemoteTarget::parse(&pending.target)
             .map(|t| t.host)
@@ -3901,6 +3944,26 @@ impl NaoiApp {
             self.backend_tx.clone(),
         );
         self.connect_dialog.close();
+        if resume {
+            // Same folder again: keep the editor and its unsaved text, then compare with
+            // what is on the remote disk now.
+            self.all_tags = collect_tags(&connected.index.articles);
+            self.all_categories = collect_categories(&connected.index.articles);
+            self.workspace_index = Some(connected.index);
+            self.backend = Backend::Remote(remote);
+            self.remote_connected = true;
+            self.remote_dropped = false;
+            self.dropped_dismissed = false;
+            self.image_loader_active = false;
+            self.apply_image_loader(cx);
+            if let (Some(rel), Some(r)) =
+                (self.current_article_rel_path.clone(), self.backend.remote())
+            {
+                r.read_text(&rel);
+            }
+            cx.notify();
+            return;
+        }
         let (article, cursor, scroll) = match pending.restore {
             Some((article, cursor, scroll)) => (article, cursor, scroll),
             None => (None, 0, 0.0),
@@ -3925,6 +3988,12 @@ impl NaoiApp {
             cx.notify();
             return;
         }
+        if self.has_unsaved_edits && !self.is_remote_connected() {
+            // Nothing can be saved now; keep the buffer instead of dropping it.
+            self.dropped_dismissed = true;
+            cx.notify();
+            return;
+        }
         if self.has_unsaved_edits {
             self.flush_current_article_save(cx);
         }
@@ -3936,6 +4005,8 @@ impl NaoiApp {
         self.backend_generation += 1;
         self.remote_connected = false;
         self.remote_dropped = false;
+        self.dropped_dismissed = false;
+        self.remote_disk_content = None;
         self.pending_open_rel = None;
         self.pending_caret = None;
         self.selected_folder = None;
@@ -3960,6 +4031,12 @@ impl NaoiApp {
         self.char_count = 0;
         self.title_segments = vec![SharedString::new_static("NAoi")];
         self.persist_state(cx);
+        cx.notify();
+    }
+
+    /// Hides the dropped connection bar. The open article and its buffer stay as they are.
+    pub fn dismiss_dropped_bar(&mut self, cx: &mut Context<Self>) {
+        self.dropped_dismissed = true;
         cx.notify();
     }
 
@@ -4003,6 +4080,7 @@ impl NaoiApp {
                     Ok(loaded) => {
                         let abs_path = folder.join(&rel);
                         let meta = self.article_meta(&rel, &abs_path, &loaded.text, false);
+                        self.remote_disk_content = Some(loaded.text.clone());
                         self.apply_opened_article(
                             rel.clone(),
                             abs_path,
@@ -4024,6 +4102,43 @@ impl NaoiApp {
                     Err(err) => {
                         self.pending_caret = None;
                         self.status_notice = Some(err);
+                    }
+                }
+            }
+            RemoteMsg::Saved { rel, content, entry } => {
+                if self.current_article_rel_path.as_deref() == Some(rel.as_str()) {
+                    self.remote_disk_content = Some(content);
+                }
+                if let Some(entry) = entry {
+                    self.apply_rescanned_article(&rel, entry);
+                }
+            }
+            RemoteMsg::DiskText { rel, result } => {
+                if self.current_article_rel_path.as_deref() != Some(rel.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(text) if self.remote_disk_content.as_deref() == Some(text.as_str()) => {
+                        self.backend.set_open_file(Some(&rel), Some(&text));
+                        if self.has_unsaved_edits {
+                            self.flush_current_article_save(cx);
+                        }
+                    }
+                    Ok(text) => {
+                        // Changed on the remote side too: reload, or show the conflict bar
+                        // when there are unsaved edits.
+                        self.handle_workspace_event(
+                            WorkspaceEvent::OpenFileModifiedExternally {
+                                rel_path: rel,
+                                new_disk_content: text,
+                            },
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        if self.has_unsaved_edits {
+                            self.flush_current_article_save(cx);
+                        }
                     }
                 }
             }
@@ -4084,6 +4199,7 @@ impl NaoiApp {
             RemoteMsg::Restored { rel, result } => match result {
                 Ok((text, entry)) => {
                     self.apply_rescanned_article(&rel, entry);
+                    self.remote_disk_content = Some(text.clone());
                     if self.current_article_rel_path.as_deref() == Some(rel.as_str())
                         && let Some(folder) = self.selected_folder.clone()
                     {
@@ -4535,7 +4651,7 @@ impl NaoiApp {
                             .text_color(palette.text)
                             .hover(|s| s.bg(palette.bg_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.disconnect_remote(cx);
+                                this.dismiss_dropped_bar(cx);
                             }))
                             .child(DROPPED_CLOSE),
                     ),
@@ -5287,7 +5403,7 @@ impl Render for NaoiApp {
             cx,
         );
 
-        let dropped_el = if self.remote_dropped && !self.focus_mode {
+        let dropped_el = if self.remote_dropped && !self.dropped_dismissed && !self.focus_mode {
             Some(self.render_dropped_bar(&palette, cx))
         } else {
             None

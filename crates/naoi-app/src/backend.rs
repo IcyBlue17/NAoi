@@ -215,6 +215,16 @@ pub enum RemoteMsg {
         rel: String,
         error: String,
     },
+    /// The write reached the remote disk. `entry` is set when the index entry was refreshed.
+    Saved {
+        rel: String,
+        content: String,
+        entry: Option<Option<ArticleEntry>>,
+    },
+    DiskText {
+        rel: String,
+        result: std::result::Result<String, String>,
+    },
     ArticleRescanned {
         rel: String,
         entry: Option<ArticleEntry>,
@@ -581,14 +591,24 @@ impl RemoteBackend {
                 t,
                 VersionRequest::RecordEditActivity {
                     rel: rel.clone(),
-                    content,
+                    content: content.clone(),
                 },
             );
-            if rescan {
-                let entry = rescan_one(t, &rel);
-                return Some(RemoteMsg::ArticleRescanned { rel, entry });
-            }
-            None
+            let entry = rescan.then(|| rescan_one(t, &rel));
+            Some(RemoteMsg::Saved { rel, content, entry })
+        });
+    }
+
+    /// Reads the current text of an article from the remote disk.
+    pub fn read_text(&self, rel: &str) {
+        let rel = rel.to_string();
+        self.core.submit(move |t| {
+            let result = match t.request(Request::ReadText { rel: rel.clone() }) {
+                Ok(Response::Text(text)) => Ok(text),
+                Ok(_) => Err("远程服务端返回了意外的应答".to_string()),
+                Err(err) => Err(err_text(err)),
+            };
+            Some(RemoteMsg::DiskText { rel, result })
         });
     }
 
