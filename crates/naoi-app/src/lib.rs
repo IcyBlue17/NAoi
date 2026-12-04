@@ -2520,4 +2520,69 @@ mod tests {
         assert_eq!(opts[0].port_forwards.len(), 1);
         assert_eq!(opts[0].port_forwards[0].local_port, Some(14000));
     }
+
+    // Real ssh end to end run. Needs a reachable ssh server and a built naoi-server:
+    //   NAOI_TEST_SSH_TARGET=host NAOI_TEST_SERVER_PATH=/path/to/naoi-server \
+    //   cargo test -p naoi-app -- --ignored remote_over_real_ssh
+    #[gpui_kit::test]
+    #[ignore]
+    fn remote_over_real_ssh(cx: &mut TestAppContext) {
+        let (Ok(target), Ok(server_path)) = (
+            std::env::var("NAOI_TEST_SSH_TARGET"),
+            std::env::var("NAOI_TEST_SERVER_PATH"),
+        ) else {
+            return;
+        };
+        let blog = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("a.md"), "# a\n").unwrap();
+        let dirs = AppDirs::from_base(local_data.path());
+        naoi_store::AppSettings {
+            remote_hosts: vec![naoi_store::RemoteHostSettings {
+                target: target.clone(),
+                server_path: Some(server_path),
+                port_forwards: Vec::new(),
+            }],
+            ..Default::default()
+        }
+        .save(&dirs)
+        .unwrap();
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let (handle, app) = open_naoi_window_with_services(cx, dirs, creds);
+
+        let folder = blog.path().to_string_lossy().into_owned();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect(target.clone(), folder, None, None, cx)
+            })
+        });
+        pump(cx, handle, &app, "ssh connection", |a, _| {
+            a.is_remote_connected() && a.selected_folder().is_some()
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| this.open_article("a.md", Some(window), cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "article", |a, _| {
+            a.current_article_rel_path() == Some("a.md")
+        });
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "over ssh\n", cx);
+                });
+                this.flush_current_article_save(cx);
+                this.tag_current_article("ssh", None, cx).unwrap();
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "save and tag over ssh", |a, _| {
+            fs::read_to_string(blog.path().join("a.md"))
+                .unwrap()
+                .contains("over ssh")
+                && !a.timeline_sections().is_empty()
+        });
+        cx.update(|cx| app.update(cx, |this, cx| this.disconnect_remote(cx)));
+    }
 }
