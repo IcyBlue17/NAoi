@@ -311,6 +311,15 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 
 后续步骤新增文案在实现前继续列出确认。
 
+### 5.8 菜单栏
+
+- 菜单由 `crates/naoi-app/src/menus.rs` 定义，用 `cx.set_menus` 设置。macOS 显示系统菜单栏；Linux 与 Windows 上 GPUI 只保存菜单，标题栏左侧用 `gpui-component` 的 `AppMenuBar` 画出同一份菜单，专注状态下隐藏。
+- 菜单内容依赖一份状态快照（专注状态、侧栏、源码模式、段落聚焦、打字机、大纲、远程连接、最近打开）。快照变化时重新 `set_menus`，可切换的项用勾选反映当前状态。
+- 每个菜单项对应一个 action；命令面板里的同名命令与菜单共用 `execute_command`。
+- 菜单：`文件`、`编辑`、`搜索`、`视图`、`版本`、`帮助`。macOS 另有应用菜单 `NAoi` 和 `窗口`，且 `退出` 在应用菜单里。需要弹窗的项以 `…` 结尾。
+- `最近打开` 最多 10 项，记录在 `state.json` 的 `recent`，类型为 `RecentLocation::Local { path }` 或 `RecentLocation::Remote { target, folder }`；旧状态文件没有该字段时按空列表处理。为空时显示禁用项 `无`。
+- `关于 NAoi` 用原生对话框显示版本与许可，不另做界面。
+
 ---
 
 ## 6. 编辑器

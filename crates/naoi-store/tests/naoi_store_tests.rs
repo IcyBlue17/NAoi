@@ -315,6 +315,7 @@ fn atomic_write_and_state_settings_persistence_round_trip() {
         scroll_y_offset: 128.5,
         left_sidebar_open: false,
         right_sidebar_open: true,
+        recent: Vec::new(),
     };
     save_state(&dirs, &state).expect("save state");
     assert!(dirs.state_path().is_file());

@@ -1,5 +1,6 @@
 pub mod bars;
 pub mod frontmatter_card;
+pub mod menus;
 pub mod overlay;
 pub mod settings_modal;
 pub mod workspace;
@@ -1940,5 +1941,211 @@ mod tests {
             ready
         })
         .await;
+    }
+
+    fn menu_names(menus: &[gpui_kit::OwnedMenu]) -> Vec<String> {
+        menus.iter().map(|m| m.name.to_string()).collect()
+    }
+
+    fn item_names(menu: &gpui_kit::OwnedMenu) -> Vec<String> {
+        menu.items
+            .iter()
+            .map(|item| match item {
+                gpui_kit::OwnedMenuItem::Separator => "-".to_string(),
+                gpui_kit::OwnedMenuItem::Submenu(m) => format!("> {}", m.name),
+                gpui_kit::OwnedMenuItem::SystemMenu(m) => format!("sys {}", m.name),
+                gpui_kit::OwnedMenuItem::Action { name, .. } => name.to_string(),
+            })
+            .collect()
+    }
+
+    fn find_menu(menus: &[gpui_kit::OwnedMenu], name: &str) -> gpui_kit::OwnedMenu {
+        menus
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("menu {name} missing"))
+            .clone()
+    }
+
+    fn is_checked(menu: &gpui_kit::OwnedMenu, label: &str) -> bool {
+        menu.items.iter().any(|item| {
+            matches!(item, gpui_kit::OwnedMenuItem::Action { name, checked, .. }
+                if name == label && *checked)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn menu_structure_and_copy(cx: &mut TestAppContext) {
+        let (handle, _app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let menus = cx.get_menus().expect("menus are stored");
+            let mut expected = vec!["文件", "编辑", "搜索", "视图", "版本", "帮助"];
+            if cfg!(target_os = "macos") {
+                expected.insert(0, "NAoi");
+                expected.insert(5, "窗口");
+            }
+            assert_eq!(menu_names(&menus), expected);
+
+            let file = item_names(&find_menu(&menus, "文件"));
+            let mut expected_file = vec![
+                "新建文章", "打开文件夹…", "连接远程主机…", "断开远程连接", "> 最近打开", "-",
+                "导出 HTML…", "复制富文本", "-", "关闭窗口",
+            ];
+            if !cfg!(target_os = "macos") {
+                expected_file.extend(["-", "退出"]);
+            }
+            assert_eq!(file, expected_file);
+
+            assert_eq!(
+                item_names(&find_menu(&menus, "编辑")),
+                ["撤销", "重做", "-", "剪切", "复制", "粘贴", "全选", "-", "查找替换"]
+            );
+            assert_eq!(
+                item_names(&find_menu(&menus, "搜索")),
+                ["搜索文章", "查找替换", "-", "命令面板"]
+            );
+            assert_eq!(
+                item_names(&find_menu(&menus, "视图")),
+                [
+                    "专注状态", "左侧栏", "右侧栏", "版本面板", "图床面板", "-", "整篇源码模式",
+                    "段落聚焦", "打字机模式", "大纲", "-", "切换日间与夜间主题",
+                ]
+            );
+            assert_eq!(item_names(&find_menu(&menus, "版本")), ["标记版本", "提交到 git…"]);
+            let help = item_names(&find_menu(&menus, "帮助"));
+            assert_eq!(&help[..2], ["项目主页", "报告问题"]);
+
+            // Empty recent list shows one disabled entry, and disconnect is disabled.
+            let file_menu = find_menu(&menus, "文件");
+            let gpui_kit::OwnedMenuItem::Submenu(recent) = &file_menu.items[4] else {
+                panic!("recent submenu expected");
+            };
+            assert!(matches!(
+                &recent.items[..],
+                [gpui_kit::OwnedMenuItem::Action { name, disabled: true, .. }] if name == "无"
+            ));
+            assert!(matches!(
+                &file_menu.items[3],
+                gpui_kit::OwnedMenuItem::Action { disabled: true, .. }
+            ));
+        })
+        .unwrap();
+    }
+
+    fn render_now(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn view_menu(cx: &mut TestAppContext) -> gpui_kit::OwnedMenu {
+        cx.update(|cx| find_menu(&cx.get_menus().unwrap(), "视图"))
+    }
+
+    #[gpui_kit::test]
+    fn menu_actions_change_state_and_checks_follow(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        render_now(cx, handle);
+
+        cx.dispatch_action(handle.into(), actions::ToggleFocusMode);
+        render_now(cx, handle);
+        assert!(cx.update(|cx| app.read(cx).is_focus_mode()));
+        assert!(is_checked(&view_menu(cx), "专注状态"));
+        cx.dispatch_action(handle.into(), actions::ToggleFocusMode);
+        render_now(cx, handle);
+        assert!(!cx.update(|cx| app.read(cx).is_focus_mode()));
+
+        cx.dispatch_action(handle.into(), actions::ToggleOutline);
+        render_now(cx, handle);
+        assert!(cx.update(|cx| app.read(cx).is_outline_visible()));
+        assert!(is_checked(&view_menu(cx), "大纲"));
+
+        cx.dispatch_action(handle.into(), actions::ToggleParagraphFocus);
+        cx.dispatch_action(handle.into(), actions::ToggleTypewriterMode);
+        render_now(cx, handle);
+        let view = view_menu(cx);
+        assert!(is_checked(&view, "段落聚焦"));
+        assert!(is_checked(&view, "打字机模式"));
+
+        cx.dispatch_action(handle.into(), actions::ToggleLeftSidebar);
+        render_now(cx, handle);
+        assert!(!cx.update(|cx| app.read(cx).is_left_sidebar_open()));
+        assert!(!is_checked(&view_menu(cx), "左侧栏"));
+
+        cx.dispatch_action(handle.into(), actions::ToggleS3Panel);
+        render_now(cx, handle);
+        assert_eq!(
+            cx.update(|cx| app.read(cx).right_sidebar_tab()),
+            RightSidebarTab::S3
+        );
+        assert!(is_checked(&view_menu(cx), "图床面板"));
+
+        cx.dispatch_action(handle.into(), actions::ToggleVersionPanel);
+        render_now(cx, handle);
+        assert_eq!(
+            cx.update(|cx| app.read(cx).right_sidebar_tab()),
+            RightSidebarTab::Versions
+        );
+        let view = view_menu(cx);
+        assert!(is_checked(&view, "版本面板"));
+        assert!(!is_checked(&view, "图床面板"));
+
+        cx.dispatch_action(handle.into(), actions::OpenFindReplace);
+        assert!(cx.update(|cx| app.read(cx).is_find_bar_open()));
+        cx.dispatch_action(handle.into(), actions::OpenSettings);
+        assert!(cx.update(|cx| app.read(cx).is_settings_open()));
+    }
+
+    fn recent_len(cx: &mut TestAppContext) -> usize {
+        cx.update(|cx| {
+            let file = find_menu(&cx.get_menus().unwrap(), "文件");
+            let gpui_kit::OwnedMenuItem::Submenu(recent) = &file.items[4] else {
+                panic!("recent submenu expected");
+            };
+            match &recent.items[..] {
+                [gpui_kit::OwnedMenuItem::Action { disabled: true, .. }] => 0,
+                items => items.len(),
+            }
+        })
+    }
+
+    #[gpui_kit::test]
+    fn menu_open_folder_and_recent_list(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        let blog = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("a.md"), "# a\n").unwrap();
+        render_now(cx, handle);
+        assert_eq!(recent_len(cx), 0);
+
+        cx.dispatch_action(handle.into(), actions::OpenFolder);
+        assert_eq!(cx.update(|cx| app.read(cx).folder_dialog_requests()), 1);
+
+        let path = blog.path().to_path_buf();
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.open_folder(path.clone(), Some(window), cx));
+        })
+        .unwrap();
+        render_now(cx, handle);
+        assert_eq!(recent_len(cx), 1);
+
+        let path = blog.path().to_path_buf();
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.open_folder(path.clone(), Some(window), cx));
+        })
+        .unwrap();
+        render_now(cx, handle);
+        assert_eq!(recent_len(cx), 1, "same folder is not listed twice");
+
+        cx.dispatch_action(handle.into(), actions::OpenRecent { index: 0 });
+        assert!(cx.update(|cx| app.read(cx).selected_folder().is_some()));
+        cx.dispatch_action(handle.into(), actions::OpenRecent { index: 9 });
+    }
+
+    #[gpui_kit::test]
+    fn menu_remote_actions_are_wired(cx: &mut TestAppContext) {
+        let (handle, _app, _tmp) = open_naoi_window(cx);
+        render_now(cx, handle);
+        cx.dispatch_action(handle.into(), actions::ConnectRemote);
+        cx.dispatch_action(handle.into(), actions::DisconnectRemote);
     }
 }

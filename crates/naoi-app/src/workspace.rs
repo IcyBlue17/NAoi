@@ -4,16 +4,17 @@ use crate::bars::{
     render_conflict_bar, render_find_replace_bar, render_left_sidebar_opened,
     render_outline_popover, render_right_sidebar_content,
 };
+use crate::menus::{ISSUES_URL, MenuState, PROJECT_HOME_URL, apply_menus};
 use crate::frontmatter_card::{FrontMatterCardCallbacks, FrontMatterCardState};
 use crate::overlay::{CommandId, OverlayMode, OverlayState};
 use crate::settings_modal::SettingsModalState;
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, Font, FontFallbacks, InteractiveElement, IntoElement, KeyBinding,
+    Focusable, Font, FontFallbacks, PromptLevel, InteractiveElement, IntoElement, KeyBinding,
     KeyBindingContextPredicate, MouseMoveEvent, OperatingSystem, ParentElement, PathPromptOptions,
     Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     TestSupportExt, Window,
-    component::input::{InputEvent, InputState},
+    component::{input::{InputEvent, InputState}, menu::AppMenuBar},
     div, ease_in_out, font, prelude::FluentBuilder, px,
 };
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
@@ -28,7 +29,7 @@ use naoi_s3::{
 };
 use naoi_store::{
     AppDirs, AppSettings, AppState, ArticleEntry, ArticleQuery, DraftFilter, IDLE_SNAPSHOT_SECS,
-    ImageMode, S3Config, SnapshotTrigger, StorageMode, ThemeSetting, TimelineSection, VersionEntry,
+    ImageMode, RecentLocation, S3Config, SnapshotTrigger, StorageMode, ThemeSetting, TimelineSection, VersionEntry,
     VersionStore, WorkspaceEvent, WorkspaceIndex, WorkspaceWatcher, atomic_write, atomic_write_str,
     collect_categories, collect_tags, filter_articles, group_articles_by_month, load_cached_index,
     normalize_rel_path, scan_workspace,
@@ -47,6 +48,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TITLEBAR_HEIGHT_PX: f32 = 38.0;
+pub const TITLEBAR_MENU_WIDTH_PX: f32 = 270.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 220.0;
 pub const STATUSBAR_HEIGHT_PX: f32 = 26.0;
 pub const FOCUS_EDITOR_MAX_WIDTH_PX: f32 = 680.0;
@@ -83,8 +85,36 @@ pub mod actions {
             OverlaySelectDown,
             OverlayConfirm,
             OverlayCancel,
+            About,
+            OpenFolder,
+            ConnectRemote,
+            DisconnectRemote,
+            CloseWindow,
+            Quit,
+            HideApp,
+            HideOtherApps,
+            ShowAllApps,
+            MinimizeWindow,
+            ZoomWindow,
+            ToggleVersionPanel,
+            ToggleS3Panel,
+            ToggleParagraphFocus,
+            ToggleTypewriterMode,
+            ToggleOutline,
+            ExportHtml,
+            CopyRichText,
+            CommitToGit,
+            OpenProjectHome,
+            ReportIssue,
         ]
     );
+
+    /// Opens entry `index` of the recent locations list.
+    #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+    #[action(namespace = naoi_app, no_json)]
+    pub struct OpenRecent {
+        pub index: usize,
+    }
 }
 
 pub fn register_keybindings(cx: &mut App) {
@@ -132,6 +162,19 @@ pub fn register_keybindings(cx: &mut App) {
         bind("secondary-s", actions::TagVersion, None, cx),
         bind("secondary-f", actions::OpenFindReplace, None, cx),
         bind("secondary-,", actions::OpenSettings, None, cx),
+        bind("secondary-o", actions::OpenFolder, None, cx),
+        bind("secondary-shift-o", actions::ConnectRemote, None, cx),
+        bind("secondary-w", actions::CloseWindow, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-q", actions::Quit, None, cx),
+        #[cfg(not(target_os = "macos"))]
+        bind("ctrl-q", actions::Quit, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-h", actions::HideApp, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("alt-cmd-h", actions::HideOtherApps, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-m", actions::MinimizeWindow, None, cx),
         bind(
             "secondary-/",
             actions::ToggleSourceMode,
@@ -402,6 +445,10 @@ pub struct NaoiApp {
     last_copied_rich_html: Option<String>,
     exited: bool,
 
+    menu_bar: Entity<AppMenuBar>,
+    menu_state: Option<MenuState>,
+    remote_connected: bool,
+
     extra_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -562,6 +609,9 @@ impl NaoiApp {
             last_exported_html: None,
             last_copied_rich_html: None,
             exited: false,
+            menu_bar: AppMenuBar::new(cx),
+            menu_state: None,
+            remote_connected: false,
             extra_subscriptions: Vec::new(),
             _subscriptions: vec![
                 editor_sub,
@@ -598,6 +648,7 @@ impl NaoiApp {
 
         app.hydrate_s3_panel(cx);
         app.start_background_poller(cx);
+        app.refresh_menus(cx);
         app
     }
 
@@ -815,6 +866,8 @@ impl NaoiApp {
         self.all_categories = collect_categories(&index.articles);
         self.workspace_index = Some(index);
         self.selected_folder = Some(folder.clone());
+        self.state
+            .push_recent(RecentLocation::Local { path: folder.clone() });
         self.draft_filter = DraftFilter::All;
         self.tag_filter = None;
         self.current_article_rel_path = None;
@@ -1305,15 +1358,13 @@ impl NaoiApp {
         }
         let cursor = self.editor.read(cx).caret_byte();
         let scroll_y: f32 = self.editor.read(cx).scroll_offset_y().into();
-        let state = AppState {
-            last_folder: self.selected_folder.clone(),
-            last_article_rel_path: self.current_article_rel_path.clone(),
-            cursor_byte_offset: cursor,
-            scroll_y_offset: scroll_y,
-            left_sidebar_open: self.left_sidebar.open,
-            right_sidebar_open: self.right_sidebar.open,
-        };
-        let _ = state.save(&self.app_dirs);
+        self.state.last_folder = self.selected_folder.clone();
+        self.state.last_article_rel_path = self.current_article_rel_path.clone();
+        self.state.cursor_byte_offset = cursor;
+        self.state.scroll_y_offset = scroll_y;
+        self.state.left_sidebar_open = self.left_sidebar.open;
+        self.state.right_sidebar_open = self.right_sidebar.open;
+        let _ = self.state.save(&self.app_dirs);
     }
 
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -1402,12 +1453,20 @@ impl NaoiApp {
     }
 
     pub fn toggle_s3_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel(RightSidebarTab::S3, cx);
+    }
+
+    pub fn toggle_versions_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel(RightSidebarTab::Versions, cx);
+    }
+
+    fn toggle_right_panel(&mut self, tab: RightSidebarTab, cx: &mut Context<Self>) {
         if self.focus_mode {
             if !self.focus_right_slideout.open {
-                self.right_sidebar_tab = RightSidebarTab::S3;
+                self.right_sidebar_tab = tab;
                 self.set_focus_right_slideout(true, cx);
-            } else if self.right_sidebar_tab != RightSidebarTab::S3 {
-                self.right_sidebar_tab = RightSidebarTab::S3;
+            } else if self.right_sidebar_tab != tab {
+                self.right_sidebar_tab = tab;
                 cx.notify();
             } else {
                 self.set_focus_right_slideout(false, cx);
@@ -1416,10 +1475,10 @@ impl NaoiApp {
         }
 
         if !self.right_sidebar.open {
-            self.right_sidebar_tab = RightSidebarTab::S3;
+            self.right_sidebar_tab = tab;
             self.toggle_right_sidebar(cx);
-        } else if self.right_sidebar_tab != RightSidebarTab::S3 {
-            self.right_sidebar_tab = RightSidebarTab::S3;
+        } else if self.right_sidebar_tab != tab {
+            self.right_sidebar_tab = tab;
             cx.notify();
         } else {
             self.toggle_right_sidebar(cx);
@@ -2998,14 +3057,12 @@ impl NaoiApp {
     fn persist_state(&mut self, cx: &App) {
         let cursor = self.editor.read(cx).caret_byte();
         let scroll_y: f32 = self.editor.read(cx).scroll_offset_y().into();
-        self.state = AppState {
-            last_folder: self.selected_folder.clone(),
-            last_article_rel_path: self.current_article_rel_path.clone(),
-            cursor_byte_offset: cursor,
-            scroll_y_offset: scroll_y,
-            left_sidebar_open: self.left_sidebar.open,
-            right_sidebar_open: self.right_sidebar.open,
-        };
+        self.state.last_folder = self.selected_folder.clone();
+        self.state.last_article_rel_path = self.current_article_rel_path.clone();
+        self.state.cursor_byte_offset = cursor;
+        self.state.scroll_y_offset = scroll_y;
+        self.state.left_sidebar_open = self.left_sidebar.open;
+        self.state.right_sidebar_open = self.right_sidebar.open;
         let _ = self.state.save(&self.app_dirs);
     }
 
@@ -3353,6 +3410,71 @@ impl NaoiApp {
         }
     }
 
+    fn current_menu_state(&self, cx: &App) -> MenuState {
+        let (versions_panel_open, s3_panel_open) =
+            MenuState::right_panel(self.right_sidebar.open, self.right_sidebar_tab);
+        MenuState {
+            focus_mode: self.focus_mode,
+            left_sidebar_open: self.left_sidebar.open,
+            versions_panel_open,
+            s3_panel_open,
+            right_sidebar_open: self.right_sidebar.open,
+            source_mode: self.editor.read(cx).is_source_mode(),
+            paragraph_focus: self.settings.focus_paragraph_mode,
+            typewriter_mode: self.settings.typewriter_mode,
+            outline_visible: self.outline_pinned,
+            remote_connected: self.remote_connected,
+            recent: self.state.recent.clone(),
+        }
+    }
+
+    /// Rebuilds the application menu if anything it shows has changed.
+    fn refresh_menus(&mut self, cx: &mut Context<Self>) {
+        let next = self.current_menu_state(cx);
+        if self.menu_state.as_ref() == Some(&next) {
+            return;
+        }
+        apply_menus(&next, cx);
+        self.menu_state = Some(next);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+    }
+
+    pub fn open_recent(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(location) = self.state.recent.get(index).cloned() else {
+            return;
+        };
+        match location {
+            RecentLocation::Local { path } => self.open_folder(path, Some(window), cx),
+            // Opening remote entries is added together with the remote backend.
+            RecentLocation::Remote { .. } => {}
+        }
+    }
+
+    /// Entry point for the connect dialog. The remote backend fills this in.
+    pub fn open_connect_remote(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Closes the active remote connection. The remote backend fills this in.
+    pub fn disconnect_remote(&mut self, _cx: &mut Context<Self>) {}
+
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!("版本 {}\nMIT 许可", env!("CARGO_PKG_VERSION"));
+        let rx = window.prompt(PromptLevel::Info, "NAoi", Some(&detail), &["好"], cx);
+        cx.spawn(async move |_, _| {
+            let _ = rx.await;
+        })
+        .detach();
+    }
+
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_all_on_exit(cx);
+        window.remove_window();
+    }
+
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.flush_all_on_exit(cx);
+        cx.quit();
+    }
+
     fn execute_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             CommandId::SearchArticles => {
@@ -3612,6 +3734,17 @@ impl NaoiApp {
                             div().w(px(12.0)).h_full().flex_shrink_0()
                         }
                     })
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.child(
+                            div()
+                                .id("titlebar-menu-bar")
+                                .h_full()
+                                .flex_shrink_0()
+                                .w(px(TITLEBAR_MENU_WIDTH_PX))
+                                .mr(px(8.0))
+                                .child(self.menu_bar.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .id("titlebar-path")
@@ -3696,6 +3829,27 @@ impl NaoiApp {
                                     this.trigger_open_folder(cx);
                                 }))
                                 .child("打开文件夹"),
+                        )
+                        .child(
+                            div()
+                                .id("connect-remote-button")
+                                .role(Role::Button)
+                                .test_support()
+                                .aria_label("连接远程主机")
+                                .cursor_pointer()
+                                .self_start()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.bg_editor)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .text_color(palette.text)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_connect_remote(window, cx);
+                                }))
+                                .child("连接远程主机"),
                         ),
                 )
                 .into_any_element();
@@ -4280,6 +4434,7 @@ impl Focusable for NaoiApp {
 
 impl Render for NaoiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_menus(cx);
         if self.pending_fm_sync {
             self.pending_fm_sync = false;
             if let Some(meta) = self.current_meta.clone() {
@@ -4382,6 +4537,66 @@ impl Render for NaoiApp {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_action(cx.listener(|this, _: &actions::ToggleFocusMode, _, cx| {
                 this.toggle_focus_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::About, window, cx| {
+                this.show_about(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenFolder, _, cx| {
+                this.trigger_open_folder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ConnectRemote, window, cx| {
+                this.open_connect_remote(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::DisconnectRemote, _, cx| {
+                this.disconnect_remote(cx);
+            }))
+            .on_action(cx.listener(|this, action: &actions::OpenRecent, window, cx| {
+                this.open_recent(action.index, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CloseWindow, window, cx| {
+                this.close_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Quit, _, cx| {
+                this.quit_app(cx);
+            }))
+            .on_action(cx.listener(|_, _: &actions::HideApp, _, cx| cx.hide()))
+            .on_action(cx.listener(|_, _: &actions::HideOtherApps, _, cx| cx.hide_other_apps()))
+            .on_action(cx.listener(|_, _: &actions::ShowAllApps, _, cx| cx.unhide_other_apps()))
+            .on_action(cx.listener(|_, _: &actions::MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &actions::ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleVersionPanel, _, cx| {
+                this.toggle_versions_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleS3Panel, window, cx| {
+                this.execute_command(CommandId::ToggleS3Panel, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleParagraphFocus, window, cx| {
+                this.execute_command(CommandId::ToggleParagraphFocus, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleTypewriterMode, window, cx| {
+                this.execute_command(CommandId::ToggleTypewriterMode, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleOutline, window, cx| {
+                this.execute_command(CommandId::ToggleOutline, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ExportHtml, window, cx| {
+                this.execute_command(CommandId::ExportHtml, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CopyRichText, window, cx| {
+                this.execute_command(CommandId::CopyRichText, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CommitToGit, window, cx| {
+                this.execute_command(CommandId::CommitToGit, window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &actions::OpenProjectHome, _, cx| {
+                cx.open_url(PROJECT_HOME_URL);
+            }))
+            .on_action(cx.listener(|_, _: &actions::ReportIssue, _, cx| {
+                cx.open_url(ISSUES_URL);
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleLeftSidebar, _, cx| {
                 this.toggle_left_sidebar(cx);
