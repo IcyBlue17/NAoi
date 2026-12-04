@@ -100,7 +100,7 @@ if [ "$SIGNING_MODE" = "developer-id" ]; then
     --timestamp \
     --options runtime \
     ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
-    -s "$SIGNING_IDENTITY" \
+    -s "$CERT_SHA1" \
     --identifier "$BUNDLE_ID" \
     "$APP_DIR"
 else
@@ -109,7 +109,7 @@ else
     --deep \
     --timestamp=none \
     ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
-    -s "$SIGNING_IDENTITY" \
+    -s "$CERT_SHA1" \
     --identifier "$BUNDLE_ID" \
     -r="designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\"" \
     "$APP_DIR"
@@ -163,9 +163,9 @@ fi
 
 # Sign and verify the DMG
 if [ "$SIGNING_MODE" = "developer-id" ]; then
-  codesign --force --timestamp ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$SIGNING_IDENTITY" "$DMG_PATH"
+  codesign --force --timestamp ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$CERT_SHA1" "$DMG_PATH"
 else
-  codesign --force --timestamp=none ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$SIGNING_IDENTITY" "$DMG_PATH"
+  codesign --force --timestamp=none ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$CERT_SHA1" "$DMG_PATH"
 fi
 
 codesign --verify --verbose=2 "$DMG_PATH"
