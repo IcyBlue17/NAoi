@@ -1,0 +1,222 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check:
+    name: Linux Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI Linux dependencies and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            libegl1-mesa-dev \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            pkg-config \
+            fonts-jetbrains-mono \
+            fonts-noto-cjk \
+            xvfb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+
+      - name: Run anti-AI-slop and license audit
+        run: python3 scripts/ci-checks.py
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run headless smoke test
+        run: xvfb-run -a cargo run -p naoi-app -- --smoke-test
+
+  macos-arm64-dmg:
+    name: macOS arm64 DMG
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain for Apple Silicon
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy, rustfmt
+
+      - name: Ensure aarch64-apple-darwin target installed
+        run: rustup target add aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Import macOS signing certificate
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_DEV_ID_P12: ${{ secrets.APPLE_DEV_ID_P12 }}
+          APPLE_DEV_ID_PASSWORD: ${{ secrets.APPLE_DEV_ID_PASSWORD }}
+          APPLE_DEV_ID_IDENTITY: ${{ secrets.APPLE_DEV_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/signing.p12"
+
+          if [ -n "${APPLE_DEV_ID_P12:-}" ] && [ -n "${APPLE_DEV_ID_PASSWORD:-}" ] && [ -n "${APPLE_DEV_ID_IDENTITY:-}" ]; then
+            printf '%s' "$APPLE_DEV_ID_P12" | python3 -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))" > "$P12_PATH"
+            P12_PASS="$APPLE_DEV_ID_PASSWORD"
+            SIGNING_IDENTITY="$APPLE_DEV_ID_IDENTITY"
+            SIGNING_MODE="developer-id"
+          elif [ -n "${MACOS_SIGNING_CERT_P12:-}" ] && [ -n "${MACOS_SIGNING_CERT_PASSWORD:-}" ]; then
+            printf '%s' "$MACOS_SIGNING_CERT_P12" | python3 -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))" > "$P12_PATH"
+            P12_PASS="$MACOS_SIGNING_CERT_PASSWORD"
+            SIGNING_IDENTITY="NAoi Code Signing"
+            SIGNING_MODE="self-signed"
+          else
+            echo "missing signing certificate secrets" >&2
+            exit 1
+          fi
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$P12_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$P12_PASS" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+
+          if [ "$SIGNING_MODE" = "self-signed" ]; then
+            CERT_PEM="${RUNNER_TEMP}/signing-cert.pem"
+            security find-certificate -c "$SIGNING_IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
+            security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN_PATH" "$CERT_PEM" || echo "skipped user trust update"
+            rm -f "$CERT_PEM"
+          fi
+
+          rm -f "$P12_PATH"
+
+          {
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+            echo "SIGNING_IDENTITY=$SIGNING_IDENTITY"
+            echo "SIGNING_MODE=$SIGNING_MODE"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release binary for Apple Silicon
+        run: cargo build --release --target aarch64-apple-darwin -p naoi-app
+
+      - name: Package signed macOS arm64 DMG
+        run: ./scripts/package-macos-dmg.sh
+
+      - name: Notarize DMG if Apple Developer ID credentials are configured
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${SIGNING_MODE:-}" = "developer-id" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+            DMG_PATH="$(ls dist/NAoi-*-macos-arm64.dmg | head -n 1)"
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+            DMG_NAME="$(basename "$DMG_PATH")"
+            (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+          else
+            echo "skipping Apple notarization (Developer ID credentials not configured)"
+          fi
+
+      - name: Clean up temporary keychain
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/signing.p12" "${RUNNER_TEMP}/signing-cert.pem"
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NAoi-macos-arm64.dmg
+          path: |
+            dist/NAoi-*-macos-arm64.dmg
+            dist/NAoi-*-macos-arm64.dmg.sha256
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [linux-check, macos-arm64-dmg]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS arm64 DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: NAoi-macos-arm64.dmg
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

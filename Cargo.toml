@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+gpui-kit = "=0.12.0"
+ropey = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+unicode-segmentation = "1.12"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+saphyr = "0.4"
+toml_edit = "0.25"
+similar = { version = "2.7", features = ["unicode"] }
+notify = "9"
+gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "blob-diff", "index", "worktree-mutation", "status", "max-performance"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image-webp = "0.2"
+sha2 = "0.11"
+hex = "0.4"
+jiff = "1.1"
+dirs = "6"
+url = "2"
+tempfile = "3"
+ratex-gpui = { version = "0.4", default-features = false }
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+windows-native-keyring-store = "1"
+zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["rt-async-io-crypto-rust"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "html", "regex-fancy"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"

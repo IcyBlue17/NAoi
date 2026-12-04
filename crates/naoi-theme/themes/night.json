@@ -1,0 +1,39 @@
+{
+  "name": "灯下",
+  "mode": "Night",
+  "colors": {
+    "bg_editor": "#2A2420",
+    "bg_surface": "#221D1A",
+    "bg_overlay": "#2F2823",
+    "bg_hover": "#332B26",
+    "border": "#3A322D",
+    "text": "#E8DFD3",
+    "text_muted": "#8C8077",
+    "accent": "#E0A06A",
+    "selection": "#E0A06A38",
+    "shadow_overlay": "#0A080652",
+    "alert_note": "#7FA8A5",
+    "alert_tip": "#88AA84",
+    "alert_important": "#E0A06A",
+    "alert_warning": "#DFA659",
+    "alert_caution": "#D67668",
+    "diff_added": "#88AA84",
+    "diff_modified": "#DFA659",
+    "diff_deleted": "#D67668"
+  },
+  "typography": {
+    "ui_font_family": "JetBrains Mono",
+    "editor_font_family": "JetBrains Mono",
+    "cjk_fallback_fonts": [
+      "LXGW WenKai",
+      "霞鹜文楷",
+      "Source Han Serif SC",
+      "思源宋体",
+      "PingFang SC",
+      "Noto Sans CJK SC"
+    ],
+    "ui_font_size_px": 13.0,
+    "editor_font_size_px": 17.0,
+    "editor_line_height": 1.8
+  }
+}

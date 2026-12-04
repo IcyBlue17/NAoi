@@ -1,0 +1,1944 @@
+pub mod bars;
+pub mod frontmatter_card;
+pub mod overlay;
+pub mod settings_modal;
+pub mod workspace;
+
+use anyhow::{Context, bail};
+use gpui_kit::{App, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+use naoi_editor::NaoiEditor;
+use naoi_theme::NaoiTheme;
+use std::borrow::Cow;
+
+pub use bars::{ArticleSortMode, ExternalConflict, RightSidebarTab};
+pub use overlay::{
+    CMD_COMMIT_TO_GIT, CMD_COPY_RICH_TEXT, CMD_EXPORT_HTML, CMD_FIND_REPLACE, CMD_NEW_ARTICLE,
+    CMD_OPEN_SETTINGS, CMD_SEARCH_ARTICLES, CMD_TAG_VERSION, CMD_TOGGLE_EMPTY_STATE,
+    CMD_TOGGLE_FOCUS_MODE, CMD_TOGGLE_LEFT_SIDEBAR, CMD_TOGGLE_OUTLINE,
+    CMD_TOGGLE_PARAGRAPH_FOCUS, CMD_TOGGLE_RIGHT_SIDEBAR, CMD_TOGGLE_S3_PANEL,
+    CMD_TOGGLE_SOURCE_MODE, CMD_TOGGLE_THEME, CMD_TOGGLE_TYPEWRITER_MODE, CommandId, OverlayMode,
+};
+pub use workspace::{NaoiApp, actions, register_keybindings};
+
+const JETBRAINS_MONO_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_MEDIUM: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.ttf");
+const JETBRAINS_MONO_ITALIC: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.ttf");
+
+pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+        Cow::Borrowed(JETBRAINS_MONO_MEDIUM),
+        Cow::Borrowed(JETBRAINS_MONO_BOLD),
+        Cow::Borrowed(JETBRAINS_MONO_ITALIC),
+    ]
+}
+
+pub fn register_embedded_fonts(cx: &App) -> anyhow::Result<()> {
+    naoi_theme::register_fonts(cx, embedded_fonts())
+        .context("failed to register built-in JetBrains Mono font weights")
+}
+
+pub fn verify_jetbrains_mono_loaded(cx: &App) -> anyhow::Result<()> {
+    let names = cx.text_system().all_font_names();
+    if !names
+        .iter()
+        .any(|name| name == "JetBrains Mono" || name.contains("JetBrains Mono"))
+    {
+        bail!("JetBrains Mono font was not found in registered text system fonts");
+    }
+    Ok(())
+}
+
+pub fn init_app(cx: &mut App) -> anyhow::Result<()> {
+    gpui_kit::init(cx);
+    register_embedded_fonts(cx)?;
+    NaoiTheme::day().apply(cx);
+    NaoiEditor::register_keybindings(cx);
+    register_keybindings(cx);
+    Ok(())
+}
+
+pub fn default_window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(1160.0), px(760.0)),
+            cx,
+        )),
+        titlebar: Some(TitlebarOptions {
+            title: Some("NAoi".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.0), px(11.0))),
+        }),
+        window_min_size: Some(size(px(760.0), px(520.0))),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext, Bounds, ClipboardItem, ElementInputHandler, Entity,
+        Image as GpuiImage, ImageFormat as GpuiImageFormat, InputEvent, Point, Rgba,
+        TestAppContext, WindowHandle, base::Root, px, rgba, size,
+        test::{TestAppContextExt, TestEventExt, TestInput, TestQueryExt, TestWindowExt},
+    };
+    use naoi_s3::{CredentialStore, MemoryCredentialStore, S3Credentials};
+    use naoi_store::{AppDirs, VersionKind, WorkspaceEvent};
+    use naoi_theme::ThemeMode;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn open_naoi_window_with_services(
+        cx: &mut TestAppContext,
+        app_dirs: AppDirs,
+        cred_store: Arc<dyn CredentialStore>,
+    ) -> (WindowHandle<Root>, Entity<NaoiApp>) {
+        cx.update(|cx| {
+            init_app(cx).expect("app initialization should succeed");
+            let bounds = Bounds::new(Point::default(), size(px(1160.0), px(760.0)));
+            let (window, app) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..default_window_options(cx)
+                },
+                cx,
+                |window, cx| cx.new(|cx| NaoiApp::new_with_services(window, app_dirs, cred_store, cx)),
+            )
+            .expect("test window should open");
+            (window.downcast::<Root>().expect("base root"), app)
+        })
+    }
+
+    fn open_naoi_window(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<NaoiApp>, TempDir) {
+        let dir = tempfile::tempdir().expect("temp app dir");
+        let dirs = AppDirs::from_base(dir.path());
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let (handle, app) = open_naoi_window_with_services(cx, dirs, creds);
+        (handle, app, dir)
+    }
+
+    fn assert_rgba_eq(actual: gpui_kit::Hsla, expected_rgba: u32) {
+        let converted = Rgba::from(actual);
+        let expected = rgba(expected_rgba);
+        assert!((converted.r - expected.r).abs() < 0.01);
+        assert!((converted.g - expected.g).abs() < 0.01);
+        assert!((converted.b - expected.b).abs() < 0.01);
+        assert!((converted.a - expected.a).abs() < 0.01);
+    }
+
+    fn minimal_1x1_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    fn init_git_repo_with_file(dir: &Path, rel: &str, content: &str) {
+        let repo = gix::init(dir).expect("gix init");
+        let full = dir.join(rel);
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+        let blob = repo.write_blob(content.as_bytes()).unwrap().detach();
+        let mut editor = repo.edit_tree(repo.empty_tree().id).unwrap();
+        editor
+            .upsert(rel, gix::object::tree::EntryKind::Blob, blob)
+            .unwrap();
+        let tree_id = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            time: gix::date::Time {
+                seconds: 1_700_000_000,
+                offset: 0,
+            },
+        };
+        let mut tbuf = gix::date::parse::TimeBuf::default();
+        let sig_ref = sig.to_ref(&mut tbuf);
+        repo.commit_as(
+            sig_ref,
+            sig_ref,
+            "HEAD",
+            "initial commit",
+            tree_id,
+            std::iter::empty::<gix::ObjectId>(),
+        )
+        .unwrap();
+    }
+
+    struct MockS3Server {
+        addr: String,
+        port: u16,
+        objects: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        force_down: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockS3Server {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock S3");
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let addr = format!("http://127.0.0.1:{port}");
+            let objects = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let force_down = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            let srv_objects = Arc::clone(&objects);
+            let srv_down = Arc::clone(&force_down);
+            let srv_shutdown = Arc::clone(&shutdown);
+
+            let handle = thread::spawn(move || {
+                while !srv_shutdown.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            handle_s3_conn(stream, &srv_objects, srv_down.load(Ordering::Acquire));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                port,
+                objects,
+                force_down,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+
+        fn set_down(&self, down: bool) {
+            self.force_down.store(down, Ordering::Release);
+        }
+
+        fn object_count(&self) -> usize {
+            self.objects.lock().unwrap().len()
+        }
+    }
+
+    impl Drop for MockS3Server {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_s3_conn(
+        mut stream: TcpStream,
+        objects: &Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        down: bool,
+    ) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_text.split("\r\n");
+        let req_line = lines.next().unwrap_or_default();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        let path = target.split('?').next().unwrap_or_default().to_string();
+
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let need = content_len - body.len();
+            let mut chunk = vec![0u8; need.min(16384)];
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+            }
+        }
+        body.truncate(content_len);
+
+        if down {
+            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+
+        match method {
+            "HEAD" => {
+                let exists = objects.lock().unwrap().contains_key(&path);
+                let status = if exists { "200 OK" } else { "404 Not Found" };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            "PUT" => {
+                objects.lock().unwrap().insert(path, body);
+                let resp = "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            _ => {
+                let resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        let _ = stream.flush();
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 0 Regression Tests
+    // -------------------------------------------------------------------------
+
+    #[gpui_kit::test]
+    fn embedded_fonts_and_window_options_conform_to_spec(cx: &mut TestAppContext) {
+        let fonts = embedded_fonts();
+        assert_eq!(fonts.len(), 4);
+        for bytes in &fonts {
+            assert!(bytes.len() > 1024);
+        }
+
+        cx.update(|cx| {
+            init_app(cx).expect("init_app should succeed");
+            let _ = cx
+                .text_system()
+                .resolve_font(&gpui_kit::font("JetBrains Mono"));
+
+            let opts = default_window_options(cx);
+            assert_eq!(opts.window_min_size, Some(size(px(760.0), px(520.0))));
+            let bounds = opts
+                .window_bounds
+                .expect("default bounds should be set")
+                .get_bounds();
+            assert_eq!(bounds.size, size(px(1160.0), px(760.0)));
+            let tb = opts.titlebar.expect("titlebar options should be set");
+            assert_eq!(tb.title, Some("NAoi".into()));
+            assert!(tb.appears_transparent);
+            assert_eq!(tb.traffic_light_position, Some(point(px(12.0), px(11.0))));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn toggle_tool_and_focus_mode_via_keybinding(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            assert!(!app.read(cx).is_focus_mode());
+            assert!(window.find("titlebar").visible());
+            assert_eq!(window.find("titlebar-path").label(), Some("NAoi"));
+            assert_eq!(window.find("titlebar-save-status").label(), Some("已保存"));
+            assert!(window.find("left-sidebar").visible());
+            assert!(window.find("right-sidebar").visible());
+            assert!(window.find("status-bar").visible());
+            assert_eq!(window.find("status-word-count").label(), Some("0 字"));
+            assert_eq!(window.find("status-draft").label(), Some("草稿"));
+            assert_eq!(
+                window.find("status-unmarked-changes").label(),
+                Some("未标记改动 0 处")
+            );
+            assert_eq!(app.read(cx).editor().read(cx).style().max_width_px, None);
+
+            window.press("secondary-\\", cx);
+
+            assert!(app.read(cx).is_focus_mode());
+            assert!(window.try_find("titlebar").is_none());
+            assert!(window.find("focus-titlebar-spacer").visible());
+            assert!(window.try_find("left-sidebar").is_none());
+            assert!(window.try_find("right-sidebar").is_none());
+            assert!(window.try_find("status-bar").is_none());
+            assert_eq!(
+                app.read(cx).editor().read(cx).style().max_width_px,
+                Some(680.0)
+            );
+
+            window.press("secondary-\\", cx);
+
+            assert!(!app.read(cx).is_focus_mode());
+            assert!(window.find("titlebar").visible());
+            assert!(window.find("left-sidebar").visible());
+            assert!(window.find("right-sidebar").visible());
+            assert!(window.find("status-bar").visible());
+            assert_eq!(app.read(cx).editor().read(cx).style().max_width_px, None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn toggle_day_and_night_theme_updates_palette(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(NaoiTheme::active(cx).mode, ThemeMode::Day);
+            assert_rgba_eq(app.read(cx).palette().bg_editor, 0xFAF6EFFF);
+            assert_rgba_eq(app.read(cx).editor().read(cx).style().bg, 0xFAF6EFFF);
+
+            window.press("secondary-shift-p", cx);
+            window.input("主题", cx);
+            window.press("enter", cx);
+
+            assert!(!app.read(cx).is_overlay_open());
+            assert_eq!(NaoiTheme::active(cx).mode, ThemeMode::Night);
+            assert_rgba_eq(app.read(cx).palette().bg_editor, 0x2A2420FF);
+            assert_rgba_eq(app.read(cx).editor().read(cx).style().bg, 0x2A2420FF);
+
+            window.press("secondary-shift-p", cx);
+            window.input("主题", cx);
+            window.press("enter", cx);
+
+            assert_eq!(NaoiTheme::active(cx).mode, ThemeMode::Day);
+            assert_rgba_eq(app.read(cx).palette().bg_editor, 0xFAF6EFFF);
+            assert_rgba_eq(app.read(cx).editor().read(cx).style().bg, 0xFAF6EFFF);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn toggle_left_sidebar_with_keybinding_and_safe_open_folder(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let left = window.find("left-sidebar");
+            assert!(left.visible());
+            assert!((left.bounds().size.width - px(220.0)).abs() < px(1.0));
+            assert_eq!(window.find("left-sidebar-header").label(), Some("文章"));
+            assert_eq!(
+                window.find("left-sidebar-empty").label(),
+                Some("尚未打开文件夹")
+            );
+            assert_eq!(
+                window.find("open-folder-button").label(),
+                Some("打开文件夹")
+            );
+            assert_eq!(window.find("right-sidebar-header").label(), Some("版本"));
+            assert_eq!(window.find("right-sidebar-empty").label(), Some("暂无版本"));
+
+            window.click("open-folder-button", cx);
+            assert_eq!(app.read(cx).folder_dialog_requests(), 1);
+
+            window.press("secondary-b", cx);
+            assert!(!app.read(cx).is_left_sidebar_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("left-sidebar").is_none());
+
+            window.press("secondary-b", cx);
+            assert!(app.read(cx).is_left_sidebar_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let left = window.find("left-sidebar");
+            assert!(left.visible());
+            assert!((left.bounds().size.width - px(220.0)).abs() < px(1.0));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_search_empty_state_and_source_mode(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            window.press("secondary-shift-p", cx);
+            assert!(app.read(cx).is_overlay_open());
+            assert_eq!(
+                window.find("overlay-input").placeholder(),
+                Some("输入命令")
+            );
+            assert_eq!(
+                window.find_by_label(CMD_TOGGLE_FOCUS_MODE).selected(),
+                Some(true)
+            );
+
+            window.press("down", cx);
+            assert_eq!(
+                window.find_by_label(CMD_TOGGLE_THEME).selected(),
+                Some(true)
+            );
+            window.press("up", cx);
+            assert_eq!(
+                window.find_by_label(CMD_TOGGLE_FOCUS_MODE).selected(),
+                Some(true)
+            );
+
+            window.input("空态", cx);
+            assert_eq!(
+                app.read(cx).overlay_selected_command(),
+                Some(CommandId::ToggleEmptyArticleState)
+            );
+            window.press("enter", cx);
+
+            assert!(!app.read(cx).is_overlay_open());
+            assert!(!app.read(cx).is_article_selected());
+            assert_eq!(
+                window.find("empty-article-state").label(),
+                Some("选择或新建一篇文章")
+            );
+
+            window.press("secondary-shift-p", cx);
+            assert!(app.read(cx).is_overlay_open());
+            window.press("escape", cx);
+            assert!(!app.read(cx).is_overlay_open());
+
+            window.press("secondary-p", cx);
+            assert!(app.read(cx).is_overlay_open());
+            assert_eq!(
+                window.find("overlay-input").placeholder(),
+                Some("搜索文章")
+            );
+            assert_eq!(
+                window.find("article-search-empty").label(),
+                Some("尚未打开文件夹")
+            );
+            window.press("escape", cx);
+            assert!(!app.read(cx).is_overlay_open());
+
+            window.press("secondary-shift-p", cx);
+            window.input("空态", cx);
+            window.press("enter", cx);
+            assert!(app.read(cx).is_article_selected());
+
+            assert!(!app.read(cx).editor().read(cx).is_source_mode());
+            window.press("secondary-/", cx);
+            assert!(app.read(cx).editor().read(cx).is_source_mode());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn typing_and_ime_input_updates_statusbar_word_count(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("status-word-count").label(), Some("0 字"));
+
+            window.input("Hello 世界", cx);
+            assert_eq!(app.read(cx).char_count(), 7);
+            assert_eq!(window.find("status-word-count").label(), Some("7 字"));
+
+            let editor = app.read(cx).editor().clone();
+            let bounds = window.find("naoi-editor").bounds();
+            {
+                let mut input = TestInput::new(ElementInputHandler::new(bounds, editor), window);
+                input.compose_text(None, "nihao", None, cx);
+                assert_eq!(app.read(cx).char_count(), 12);
+                input.commit_text("你好", cx);
+            }
+            assert_eq!(app.read(cx).char_count(), 9);
+            assert_eq!(window.find("status-word-count").label(), Some("9 字"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn focus_mode_edge_slideout_and_idle_word_count(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        let win_handle: AnyWindowHandle = handle.into();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-\\", cx);
+            assert!(app.read(cx).is_focus_mode());
+            assert!(window.try_find("focus-left-sidebar").is_none());
+            assert!(window.try_find("focus-right-sidebar").is_none());
+
+            window.hover("focus-left-edge-zone", cx);
+            assert!(app.read(cx).is_focus_left_slideout_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let left = window.find("focus-left-sidebar");
+            assert!(left.visible());
+            assert!((left.bounds().size.width - px(220.0)).abs() < px(1.0));
+
+            window.pointer_move(point(px(120.0), px(200.0)), None, cx);
+            assert!(app.read(cx).is_focus_left_slideout_open());
+
+            window.hover("editor-area", cx);
+            assert!(!app.read(cx).is_focus_left_slideout_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("focus-left-sidebar").is_none());
+
+            window.hover("focus-right-edge-zone", cx);
+            assert!(app.read(cx).is_focus_right_slideout_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("focus-right-sidebar").visible());
+            window.hover("editor-area", cx);
+            assert!(!app.read(cx).is_focus_right_slideout_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("focus-right-sidebar").is_none());
+
+            window.click("naoi-editor", cx);
+            window.input("一二三", cx);
+            assert!(!app.read(cx).is_focus_idle_word_count_visible());
+            assert!(window.try_find("focus-idle-word-count").is_none());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(1500));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            assert!(app.read(cx).is_focus_idle_word_count_visible());
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(450));
+        cx.run_until_parked();
+
+        cx.update_window(win_handle, |_, window, cx| {
+            window.render_frame(cx);
+            let idle = window.find("focus-idle-word-count");
+            assert!(idle.visible());
+            assert_eq!(idle.label(), Some("3 字"));
+
+            window.input("四", cx);
+            assert!(!app.read(cx).is_focus_idle_word_count_visible());
+            assert!(window.try_find("focus-idle-word-count").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn titlebar_path_save_status_and_remaining_commands(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            app.update(cx, |this, cx| {
+                this.set_title_segments(
+                    vec![
+                        "我的博客".into(),
+                        "2026".into(),
+                        "冬天的第一杯热可可".into(),
+                    ],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("titlebar-path").label(),
+                Some("我的博客 › 2026 › 冬天的第一杯热可可")
+            );
+
+            let editor = app.read(cx).editor().clone();
+            editor.update(cx, |_, cx| {
+                cx.emit(naoi_editor::EditorEvent::SavedStateChanged { saving: true });
+            });
+        })
+        .unwrap();
+
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-save-status").label(), Some("保存中"));
+
+            let editor = app.read(cx).editor().clone();
+            editor.update(cx, |_, cx| {
+                cx.emit(naoi_editor::EditorEvent::SavedStateChanged { saving: false });
+            });
+        })
+        .unwrap();
+
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-save-status").label(), Some("已保存"));
+
+            window.press("secondary-shift-p", cx);
+            window.input("右侧", cx);
+            window.press("enter", cx);
+            assert!(!app.read(cx).is_right_sidebar_open());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("right-sidebar").is_none());
+
+            window.press("secondary-shift-p", cx);
+            window.input("搜索", cx);
+            window.press("enter", cx);
+            assert_eq!(app.read(cx).overlay_mode(), Some(OverlayMode::ArticleSearch));
+            assert_eq!(
+                window.find("overlay-input").placeholder(),
+                Some("搜索文章")
+            );
+            assert_eq!(
+                window.find("article-search-empty").label(),
+                Some("尚未打开文件夹")
+            );
+
+            window.click_at("overlay-backdrop", point(px(20.0), px(20.0)), cx);
+            assert!(!app.read(cx).is_overlay_open());
+        })
+        .unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Steps 1-6 Full Integration Tests
+    // -------------------------------------------------------------------------
+
+    #[gpui_kit::test]
+    fn workspace_open_month_groups_filters_search_and_new_article(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+
+        fs::write(
+            root.join("2026-12-01-hot-cocoa.md"),
+            "---\ntitle: 冬天的热可可\ndate: 2026-12-01\ntags: [随笔, 生活]\ndraft: true\n---\n\n正文内容\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("2026-11-15-rust-gpui.md"),
+            "+++\ntitle = \"Rust 随想\"\ndate = \"2026-11-15\"\ntags = [\"Rust\"]\ndraft = false\n+++\n\n第二篇正文\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("2026-10-03-notes.md"),
+            "# 秋天笔记\n\n从文件名推断日期\n",
+        )
+        .unwrap();
+
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+            });
+            window.render_frame(cx);
+
+            assert!(!app.read(cx).is_article_selected());
+            assert_eq!(
+                window.find("empty-article-state").label(),
+                Some("选择或新建一篇文章")
+            );
+            assert_eq!(window.find(("month-group", 0usize)).label(), Some("2026 年 12 月"));
+            assert_eq!(window.find(("month-group", 1usize)).label(), Some("2026 年 11 月"));
+            assert_eq!(window.find(("month-group", 2usize)).label(), Some("2026 年 10 月"));
+
+            // Filter by draft tab
+            window.click("filter-tab-draft", cx);
+            assert!(window.try_find_by_label("冬天的热可可").is_some());
+            assert!(window.try_find_by_label("Rust 随想").is_none());
+
+            // Filter by published tab
+            window.click("filter-tab-published", cx);
+            assert!(window.try_find_by_label("Rust 随想").is_some());
+            assert!(window.try_find_by_label("冬天的热可可").is_none());
+
+            // Return to all and filter by tag
+            window.click("filter-tab-all", cx);
+            window.click(("tag-chip", 0usize), cx);
+            assert!(window.try_find_by_label("Rust 随想").is_some());
+            assert!(window.try_find_by_label("冬天的热可可").is_none());
+            window.click("tag-chip-all", cx);
+
+            // Sort toggle switches between 发布时间 and 最近修改
+            assert_eq!(window.find("sort-mode-toggle").label(), Some("发布时间"));
+            window.click("sort-mode-toggle", cx);
+            assert_eq!(window.find("sort-mode-toggle").label(), Some("最近修改"));
+            window.click("sort-mode-toggle", cx);
+
+            // Cmd+P article search opens matched article
+            window.press("secondary-p", cx);
+            window.input("热可可", cx);
+            window.press("enter", cx);
+            assert!(!app.read(cx).is_overlay_open());
+            assert_eq!(
+                app.read(cx).current_article_rel_path(),
+                Some("2026-12-01-hot-cocoa.md")
+            );
+            assert!(
+                window
+                    .find("titlebar-path")
+                    .label()
+                    .unwrap()
+                    .contains("2026-12-01-hot-cocoa.md")
+            );
+
+            // Cmd+N scaffolds new article following recent YAML template and opens it
+            window.press("secondary-n", cx);
+            window.render_frame(cx);
+            let new_rel = app
+                .read(cx)
+                .current_article_rel_path()
+                .expect("new article selected")
+                .to_string();
+            assert!(new_rel.ends_with(".md"));
+            assert!(root.join(&new_rel).is_file());
+            assert_eq!(app.read(cx).workspace_articles().len(), 4);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn front_matter_info_card_surgical_edits_preserve_body_bytes(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        let body = "\n# Heading\n\nKeep *exact* formatting:\n  - item 1\n  - item 2\n\nTrailing line.\n";
+        let doc = format!(
+            "---\n# keep comment\ntitle: \"Original Title\"\ndate: 2026-12-04\ntags: [\"alpha\"]\ncategories: [\"Tech\"]\ndraft: true\nauthor: NaoiAuthor\n---\n{body}"
+        );
+        fs::write(root.join("2026-12-04-post.md"), &doc).unwrap();
+        fs::write(
+            root.join("2026-12-03-other.md"),
+            "---\ntitle: Other\ntags: [rust, notes]\ncategories: [Life]\n---\nOther\n",
+        )
+        .unwrap();
+
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-post.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+
+            assert!(window.find("front-matter-card").visible());
+            assert_eq!(window.find("status-draft").label(), Some("草稿"));
+
+            // Edit title via Info Card
+            window.click("fm-title-input", cx);
+            window.press("secondary-a", cx);
+            window.input("新标题", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // Add suggested workspace tag
+            window.click(("fm-tag-suggest", 0usize), cx);
+
+            // Toggle draft -> published switch
+            window.click("fm-draft-switch", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("status-draft").label(), Some("已发布"));
+
+            // Expand extra fields
+            window.click("fm-more-fields-toggle", cx);
+            assert!(window.find(("fm-extra-row", 0usize)).visible());
+
+            // Toggle Front Matter raw source visibility inside editor
+            window.click("fm-toggle-source", cx);
+            assert!(
+                app.read(cx)
+                    .editor()
+                    .read(cx)
+                    .is_front_matter_visible_in_editor()
+            );
+            assert!(window.try_find("front-matter-card").is_none());
+
+            // Return to Info Card
+            window.click("fm-toggle-card-btn", cx);
+            assert!(window.find("front-matter-card").visible());
+
+            // Flush save and verify body bytes and YAML comment are untouched
+            app.update(cx, |this, cx| this.flush_current_article_save(cx));
+            let saved = fs::read_to_string(root.join("2026-12-04-post.md")).unwrap();
+            assert!(saved.contains("# keep comment"));
+            assert!(saved.contains("title: \"新标题\""));
+            assert!(saved.contains("draft: false"));
+            assert!(saved.ends_with(body));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn external_change_auto_reload_and_conflict_bar(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        let initial = "---\ntitle: Watch Test\n---\nInitial body\n";
+        fs::write(root.join("2026-12-04-watch.md"), initial).unwrap();
+
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-watch.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+
+            // No unsaved edits -> auto-reload on external change
+            let external_v1 = "---\ntitle: Watch Test\n---\nExternal v1\n";
+            fs::write(root.join("2026-12-04-watch.md"), external_v1).unwrap();
+            app.update(cx, |this, cx| {
+                this.simulate_external_event_for_test(
+                    WorkspaceEvent::OpenFileModifiedExternally {
+                        rel_path: "2026-12-04-watch.md".to_string(),
+                        new_disk_content: external_v1.to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(!app.read(cx).has_external_conflict());
+            assert_eq!(app.read(cx).editor().read(cx).text(), external_v1);
+
+            // With unsaved local edits -> show conflict bar
+            window.click("naoi-editor", cx);
+            window.input("本地改动", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let external_v2 = "---\ntitle: Watch Test\n---\nExternal v2\n";
+            fs::write(root.join("2026-12-04-watch.md"), external_v2).unwrap();
+            app.update(cx, |this, cx| {
+                this.simulate_external_event_for_test(
+                    WorkspaceEvent::OpenFileModifiedExternally {
+                        rel_path: "2026-12-04-watch.md".to_string(),
+                        new_disk_content: external_v2.to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(window.find("conflict-bar").visible());
+            assert_eq!(window.find("conflict-bar-label").label(), Some("外部已修改"));
+
+            // Keep local overwrites disk with local content
+            window.click("conflict-keep-btn", cx);
+            assert!(!app.read(cx).has_external_conflict());
+            assert!(
+                fs::read_to_string(root.join("2026-12-04-watch.md"))
+                    .unwrap()
+                    .contains("本地改动")
+            );
+
+            // Trigger conflict again and reload from disk
+            window.click("naoi-editor", cx);
+            window.input("再次改动", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let external_v3 = "---\ntitle: Watch Test\n---\nExternal v3\n";
+            fs::write(root.join("2026-12-04-watch.md"), external_v3).unwrap();
+            app.update(cx, |this, cx| {
+                this.simulate_external_event_for_test(
+                    WorkspaceEvent::OpenFileModifiedExternally {
+                        rel_path: "2026-12-04-watch.md".to_string(),
+                        new_disk_content: external_v3.to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click("conflict-reload-btn", cx);
+            assert!(!app.read(cx).has_external_conflict());
+            assert_eq!(app.read(cx).editor().read(cx).text(), external_v3);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn autosave_tag_timeline_diff_restore_and_git_commit(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        let v0 = "---\ntitle: Versioned\n---\n\nFirst paragraph.\n";
+        init_git_repo_with_file(root, "2026-12-04-ver.md", v0);
+
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-ver.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+            assert!(app.read(cx).is_git_repo());
+            assert!(window.find("git-commit-button").visible());
+
+            // Edit buffer -> triggers saving state
+            window.click("naoi-editor", cx);
+            window.input("Second sentence. ", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-save-status").label(), Some("保存中"));
+        })
+        .unwrap();
+
+        // Wait for 1s autosave debounce
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-save-status").label(), Some("已保存"));
+            assert!(
+                fs::read_to_string(root.join("2026-12-04-ver.md"))
+                    .unwrap()
+                    .contains("Second sentence.")
+            );
+
+            // Cmd+S tag version "初稿"
+            window.press("secondary-s", cx);
+            window.input("初稿", cx);
+            window.click("tag-confirm-btn", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("status-unmarked-changes").label(),
+                Some("未标记改动 0 处")
+            );
+            assert_eq!(window.find(("timeline-group", 0usize)).label(), Some("今天"));
+
+            // Make another edit -> unmarked changes > 0
+            window.click("naoi-editor", cx);
+            window.input("Extra edit. ", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("status-unmarked-changes").label(),
+                Some("未标记改动 0 处")
+            );
+
+            // Commit to git
+            window.click("git-commit-button", cx);
+            window.input("发布前提交", cx);
+            window.click("git-commit-confirm-btn", cx);
+            window.render_frame(cx);
+
+            let entries: Vec<_> = app
+                .read(cx)
+                .timeline_sections()
+                .iter()
+                .flat_map(|s| s.entries.iter())
+                .collect();
+            assert!(entries.iter().any(|e| e.kind == VersionKind::Tagged));
+            assert!(entries.iter().any(|e| e.kind == VersionKind::Commit));
+
+            // Click Tagged entry in timeline to enter inline paragraph diff, then Esc exits
+            let tagged_idx = entries
+                .iter()
+                .position(|e| e.kind == VersionKind::Tagged)
+                .unwrap();
+            window.click(("version-item", tagged_idx), cx);
+            assert!(app.read(cx).editor().read(cx).is_version_diff_active());
+            assert!(window.find("naoi-version-diff").visible());
+            window.press("escape", cx);
+            assert!(!app.read(cx).editor().read(cx).is_version_diff_active());
+
+            // Enter diff on tagged entry again and restore it
+            window.click(("version-item", tagged_idx), cx);
+            window.click("restore-version-button", cx);
+            window.render_frame(cx);
+            assert!(!app.read(cx).editor().read(cx).is_version_diff_active());
+            assert!(!app.read(cx).editor().read(cx).text().contains("Extra edit."));
+            assert!(!fs::read_to_string(root.join("2026-12-04-ver.md"))
+                .unwrap()
+                .contains("Extra edit."));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn local_and_s3_image_paste_mock_server_and_retry(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::write(
+            root.join("2026-12-04-img.md"),
+            "---\ntitle: Image Post\n---\n\nBody\n",
+        )
+        .unwrap();
+
+        let mock_s3 = MockS3Server::start();
+        let (handle, app, app_tmp) = open_naoi_window(cx);
+        let dirs = AppDirs::from_base(app_tmp.path());
+
+        let png = minimal_1x1_png();
+        let img = GpuiImage::from_bytes(GpuiImageFormat::Png, png);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-img.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+
+            // 1. Local image paste
+            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+            window.click("naoi-editor", cx);
+            window.press("secondary-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let text_after_local = app.read(cx).editor().read(cx).text();
+            assert!(text_after_local.contains("./2026-12-04-img/"));
+            assert!(root.join("2026-12-04-img").is_dir());
+
+            // 2. Open settings (Cmd+,) and configure S3
+            window.press("secondary-,", cx);
+            assert!(app.read(cx).is_settings_open());
+            window.click("settings-image-mode-s3", cx);
+            window.click("settings-s3-path-style", cx);
+
+            window.click("settings-s3-endpoint", cx);
+            window.input(&mock_s3.addr, cx);
+            window.click("settings-s3-region", cx);
+            window.input("us-east-1", cx);
+            window.click("settings-s3-bucket", cx);
+            window.input("blog-assets", cx);
+            window.click("settings-s3-cdn", cx);
+            window.input("https://cdn.example.com", cx);
+            window.click("settings-s3-access-key", cx);
+            window.input("AKIA_TEST", cx);
+            window.click("settings-s3-secret-key", cx);
+            window.input("SECRET_TEST", cx);
+            window.click("settings-save-btn", cx);
+            assert!(!app.read(cx).is_settings_open());
+
+            // Secrets must ONLY be in CredentialStore, NEVER in settings.json
+            let settings_json = fs::read_to_string(dirs.settings_path()).unwrap();
+            assert!(!settings_json.contains("AKIA_TEST"));
+            assert!(!settings_json.contains("SECRET_TEST"));
+            let stored_creds = app.read(cx).credential_store().load().unwrap().unwrap();
+            assert_eq!(
+                stored_creds,
+                S3Credentials::new("AKIA_TEST", "SECRET_TEST")
+            );
+
+            // 3. Paste image in S3 mode -> background upload replaces token with CDN URL
+            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+            window.click("naoi-editor", cx);
+            window.press("enter", cx);
+            window.press("enter", cx);
+            window.press("secondary-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(app.read(cx).editor().read(cx).text().contains("naoi-upload://"));
+        })
+        .unwrap();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = app
+                .read(cx)
+                .editor()
+                .read(cx)
+                .text()
+                .contains("https://cdn.example.com/");
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(mock_s3.object_count(), 1);
+
+        // 4. Simulate offline S3 -> Failed + Retry button -> back online -> retry succeeds
+        mock_s3.set_down(true);
+        let alt_png = minimal_1x1_png();
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "\n\n", cx);
+                    let offset = ed.text().len();
+                    cx.emit(naoi_editor::EditorEvent::ImagePasteRequested {
+                        bytes: alt_png.clone(),
+                        ext: "png".to_string(),
+                        insert_byte_offset: offset,
+                    });
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Move caret away from the newly inserted image paragraph so it renders as a widget block
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let body_pos = ed.text().find("Body").unwrap();
+                    ed.set_caret_byte(body_pos, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window.try_find("image-retry-0").is_some();
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+
+        mock_s3.set_down(false);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("image-retry-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let text = app.read(cx).editor().read(cx).text();
+            let ready = !text.contains("naoi-upload://")
+                && text.matches("https://cdn.example.com/").count() == 2;
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    fn settings_find_replace_outline_export_and_session_restore(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::write(
+            root.join("2026-12-04-guide.md"),
+            "---\ntitle: Guide\n---\n\n# First Heading\n\nAlpha beta alpha\n\n## Second Heading\n\nEnd paragraph.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("ignored_dir/skip.md"), "# Skip\n").unwrap();
+
+        let app_tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_base(app_tmp.path());
+        let creds = Arc::new(MemoryCredentialStore::new());
+
+        let (handle1, app1) = open_naoi_window_with_services(cx, dirs.clone(), creds.clone());
+        let export_path = app_tmp.path().join("exported.html");
+
+        cx.update_window(handle1.into(), |_, window, cx| {
+            app1.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-guide.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+
+            // Find and Replace (Cmd+F)
+            window.press("secondary-f", cx);
+            assert!(app1.read(cx).is_find_bar_open());
+            window.click("find-query-input", cx);
+            window.input("alpha", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle1.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("find-match-count").label(), Some("1/2"));
+            window.click("find-replace-input", cx);
+            window.input("OMEGA", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle1.into(), |_, window, cx| {
+            window.click("find-replace-all-btn", cx);
+            assert!(app1.read(cx).editor().read(cx).text().contains("OMEGA beta OMEGA"));
+            window.press("escape", cx);
+            assert!(!app1.read(cx).is_find_bar_open());
+
+            // Outline toggle and jump
+            window.click("outline-toggle-btn", cx);
+            assert!(window.find("outline-popover").visible());
+            window.click(("outline-item", 1usize), cx);
+            let caret = app1.read(cx).editor().read(cx).caret_byte();
+            let h2_pos = app1
+                .read(cx)
+                .editor()
+                .read(cx)
+                .text()
+                .find("## Second Heading")
+                .unwrap();
+            assert!(caret >= h2_pos);
+
+            // Export HTML & Copy Rich Text
+            app1.update(cx, |this, cx| {
+                this.export_html_to_path(&export_path, cx).unwrap();
+                let rich = this.copy_rich_text(cx);
+                assert!(rich.contains("Second Heading"));
+            });
+            assert!(fs::read_to_string(&export_path).unwrap().contains("<article class=\"naoi-article\">"));
+
+            // Settings modal: enable night theme, paragraph focus, typewriter, custom ignore
+            window.press("secondary-,", cx);
+            window.click("settings-theme-night", cx);
+            window.click("settings-paragraph-focus", cx);
+            window.click("settings-typewriter-mode", cx);
+            window.click("settings-ignore-input", cx);
+            window.input("ignored_dir/", cx);
+            window.click("settings-save-btn", cx);
+
+            assert_eq!(app1.read(cx).workspace_articles().len(), 1);
+
+            // Flush exit state
+            app1.update(cx, |this, cx| this.flush_all_on_exit(cx));
+        })
+        .unwrap();
+
+        // Reopen window with same AppDirs -> restores folder, article, cursor, theme, modes, ignores
+        let (handle2, app2) = open_naoi_window_with_services(cx, dirs, creds);
+        cx.update_window(handle2.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(app2.read(cx).selected_folder(), Some(fs::canonicalize(root).unwrap().as_path()));
+            assert_eq!(
+                app2.read(cx).current_article_rel_path(),
+                Some("2026-12-04-guide.md")
+            );
+            assert_eq!(app2.read(cx).theme().mode, ThemeMode::Night);
+            assert!(app2.read(cx).editor().read(cx).is_paragraph_focus());
+            assert!(app2.read(cx).editor().read(cx).is_typewriter_mode());
+            assert!(app2.read(cx).editor().read(cx).caret_byte() > 0);
+            assert_eq!(app2.read(cx).workspace_articles().len(), 1);
+        })
+        .unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Right Sidebar S3 Panel GUI Tests
+    // -------------------------------------------------------------------------
+
+    fn configure_s3_via_modal(window: &mut gpui_kit::Window, mock_addr: &str, cx: &mut gpui_kit::App) {
+        window.click("settings-s3-path-style", cx);
+        window.click("settings-s3-endpoint", cx);
+        window.input(mock_addr, cx);
+        window.click("settings-s3-region", cx);
+        window.input("us-east-1", cx);
+        window.click("settings-s3-bucket", cx);
+        window.input("blog-assets", cx);
+        window.click("settings-s3-cdn", cx);
+        window.input("https://cdn.example.com", cx);
+        window.click("settings-s3-access-key", cx);
+        window.input("AKIA_PANEL", cx);
+        window.click("settings-s3-secret-key", cx);
+        window.input("SECRET_PANEL", cx);
+        window.click("settings-save-btn", cx);
+    }
+
+    #[gpui_kit::test]
+    fn right_sidebar_s3_tab_switch_command_palette_and_unconfigured_banner(cx: &mut TestAppContext) {
+        let (handle, app, _tmp) = open_naoi_window(cx);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).right_sidebar_tab(), RightSidebarTab::Versions);
+            assert_eq!(window.find("right-sidebar-header").label(), Some("版本"));
+            assert_eq!(window.find("right-sidebar-empty").label(), Some("暂无版本"));
+            assert_eq!(window.find("right-tab-s3").label(), Some("图床"));
+
+            // Click 图床 tab
+            window.click("right-tab-s3", cx);
+            assert_eq!(app.read(cx).right_sidebar_tab(), RightSidebarTab::S3);
+            assert!(window.find("s3-upload-dropzone").visible());
+            assert_eq!(
+                window.find("s3-article-images-empty").label(),
+                Some("暂无远程图片")
+            );
+            assert_eq!(
+                window.find("s3-unconfigured-banner").label(),
+                Some("尚未配置 S3 参数")
+            );
+
+            // Banner config button opens Settings modal
+            window.click("s3-banner-config-btn", cx);
+            assert!(app.read(cx).is_settings_open());
+            window.click("settings-close-btn", cx);
+            assert!(!app.read(cx).is_settings_open());
+
+            // Header config button also opens Settings modal
+            window.click("s3-open-settings-btn", cx);
+            assert!(app.read(cx).is_settings_open());
+            window.click("settings-close-btn", cx);
+
+            // Switch back to 版本 tab
+            window.click("right-sidebar-header", cx);
+            assert_eq!(app.read(cx).right_sidebar_tab(), RightSidebarTab::Versions);
+            assert_eq!(window.find("right-sidebar-empty").label(), Some("暂无版本"));
+
+            // Open via Command Palette (切换图床面板)
+            window.press("secondary-shift-p", cx);
+            window.input("图床", cx);
+            assert_eq!(
+                app.read(cx).overlay_selected_command(),
+                Some(CommandId::ToggleS3Panel)
+            );
+            window.press("enter", cx);
+            assert!(!app.read(cx).is_overlay_open());
+            assert_eq!(app.read(cx).right_sidebar_tab(), RightSidebarTab::S3);
+            assert!(window.find("s3-upload-dropzone").visible());
+
+            // Pick upload button triggers file picker prompt
+            window.click("s3-pick-upload-btn", cx);
+            assert_eq!(app.read(cx).s3_upload_dialog_requests(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn s3_panel_drop_upload_dedup_copy_insert_and_article_image_jump(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::write(
+            root.join("2026-12-04-panel.md"),
+            "---\ntitle: Panel Upload\n---\n\nTop paragraph.\n\n",
+        )
+        .unwrap();
+
+        let img_dir = tempfile::tempdir().unwrap();
+        let banner_path = img_dir.path().join("banner.png");
+        fs::write(&banner_path, minimal_1x1_png()).unwrap();
+        let copy_path = img_dir.path().join("banner-dup.png");
+        fs::write(&copy_path, minimal_1x1_png()).unwrap();
+
+        let mock_s3 = MockS3Server::start();
+        let app_tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_base(app_tmp.path());
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let (handle, app) = open_naoi_window_with_services(cx, dirs.clone(), creds.clone());
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-panel.md", Some(window), cx);
+            });
+            window.click("right-tab-s3", cx);
+            window.click("s3-banner-config-btn", cx);
+            configure_s3_via_modal(window, &mock_s3.addr, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("s3-unconfigured-banner").is_none());
+
+            // Simulate GPUI ExternalPaths drop onto dropzone
+            let drop_pos = window.find("s3-upload-dropzone").bounds().center();
+            let ext_paths = gpui_kit::ExternalPaths(vec![banner_path.clone()].into());
+            window.dispatch_event(
+                gpui_kit::FileDropEvent::Entered {
+                    position: drop_pos,
+                    paths: ext_paths,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::FileDropEvent::Submit { position: drop_pos }.to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+
+            assert!(
+                window
+                    .find(("s3-item-status", 0usize))
+                    .label()
+                    .is_some_and(|l| l.starts_with("上传中"))
+            );
+            assert!(window.find(("s3-item-progress", 0usize)).visible());
+        })
+        .unwrap();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("已上传"));
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(mock_s3.object_count(), 1);
+
+        // Verify history persisted to <data_dir>/naoi/s3_history.json without secrets
+        let history_path = dirs.naoi_data_dir().join("s3_history.json");
+        let history_raw = fs::read_to_string(&history_path).unwrap();
+        assert!(history_raw.contains("banner.png"));
+        assert!(history_raw.contains("https://cdn.example.com/"));
+        assert!(!history_raw.contains("AKIA_PANEL"));
+        assert!(!history_raw.contains("SECRET_PANEL"));
+
+        // Upload duplicate bytes -> deduplicated badge ("已复用")
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.upload_paths_to_s3(vec![copy_path.clone()], cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("已复用"));
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(mock_s3.object_count(), 1);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            // Copy link
+            window.click(("s3-copy-btn", 1usize), cx);
+            assert_eq!(window.find("status-notice").label(), Some("已复制链接"));
+            let copied = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert!(copied.starts_with("https://cdn.example.com/"));
+
+            // Move caret to end and insert markdown image
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.set_caret_byte(end, cx);
+                });
+            });
+            window.click(("s3-insert-btn", 1usize), cx);
+            window.render_frame(cx);
+
+            let doc_text = app.read(cx).editor().read(cx).text();
+            assert!(doc_text.contains("![banner](https://cdn.example.com/"));
+            assert!(window.try_find("s3-article-images-empty").is_none());
+            assert_eq!(
+                window.find(("s3-article-image", 0usize)).label(),
+                Some("banner")
+            );
+
+            // Move caret back to top paragraph, click article image row -> jumps caret to image offset
+            let top_pos = doc_text.find("Top paragraph.").unwrap();
+            let img_pos = doc_text.find("![banner](").unwrap();
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    ed.set_caret_byte(top_pos, cx);
+                });
+            });
+            assert_eq!(app.read(cx).editor().read(cx).caret_byte(), top_pos);
+
+            window.click(("s3-article-image", 0usize), cx);
+            assert_eq!(app.read(cx).editor().read(cx).caret_byte(), img_pos);
+
+            // Copy link from article image row
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            window.click(("s3-article-copy-btn", 0usize), cx);
+            assert_eq!(window.find("status-notice").label(), Some("已复制链接"));
+            let art_copied = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            assert!(art_copied.starts_with("https://cdn.example.com/"));
+
+            app.update(cx, |this, cx| this.flush_all_on_exit(cx));
+        })
+        .unwrap();
+
+        // Reopen window -> history hydrates from s3_history.json
+        let (handle2, app2) = open_naoi_window_with_services(cx, dirs, creds);
+        cx.update_window(handle2.into(), |_, window, cx| {
+            app2.update(cx, |this, cx| {
+                this.set_right_sidebar_tab(RightSidebarTab::S3, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("s3-item-status", 0usize)).label(),
+                Some("已复用")
+            );
+            assert_eq!(
+                window.find(("s3-item-status", 1usize)).label(),
+                Some("已上传")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn s3_panel_offline_queue_persists_retry_retry_all_and_remove(cx: &mut TestAppContext) {
+        let img_dir = tempfile::tempdir().unwrap();
+        let img1 = img_dir.path().join("one.png");
+        let img2 = img_dir.path().join("two.png");
+        let img3 = img_dir.path().join("three.png");
+        // Three distinct valid RGBA PNG dimensions (1x1, 2x2, 3x3) so WebP hashes differ
+        let png_1x1 = minimal_1x1_png();
+        let png_2x2: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0xf8, 0x0f, 0x85, 0x30, 0x06, 0x00, 0x43, 0xce, 0x07, 0xf9, 0xf7,
+            0xa2, 0xe2, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+            0x82,
+        ];
+        let png_3x3: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x56, 0x28, 0xb5, 0xbf, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0x60, 0xf8, 0xff, 0x1f, 0x81, 0x71, 0x71, 0x00, 0x4b, 0xe9, 0x11,
+            0xef, 0x02, 0xcd, 0x68, 0x48, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+            0x42, 0x60, 0x82,
+        ];
+        fs::write(&img1, &png_1x1).unwrap();
+        fs::write(&img2, &png_2x2).unwrap();
+        fs::write(&img3, &png_3x3).unwrap();
+
+        let mock_s3 = MockS3Server::start();
+        mock_s3.set_down(true);
+
+        let app_tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_base(app_tmp.path());
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let (handle1, app1) = open_naoi_window_with_services(cx, dirs.clone(), creds.clone());
+
+        cx.update_window(handle1.into(), |_, window, cx| {
+            window.click("right-tab-s3", cx);
+            window.click("s3-banner-config-btn", cx);
+            configure_s3_via_modal(window, &mock_s3.addr, cx);
+            app1.update(cx, |this, cx| {
+                this.upload_paths_to_s3(vec![img1.clone(), img2.clone()], cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle1.into(), Duration::from_secs(5), |window, cx| {
+            app1.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("失败"))
+                && window
+                    .try_find(("s3-item-status", 1usize))
+                    .is_some_and(|s| s.label() == Some("失败"));
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+
+        let queue = naoi_s3::UploadQueue::in_queue_dir(dirs.upload_queue_dir()).unwrap();
+        assert_eq!(queue.pending_count().unwrap(), 2);
+
+        cx.update_window(handle1.into(), |_, window, cx| {
+            assert!(window.find("s3-retry-all-btn").visible());
+            assert!(window.find(("s3-retry-btn", 0usize)).visible());
+            assert!(window.find(("s3-remove-btn", 0usize)).visible());
+            app1.update(cx, |this, cx| this.flush_all_on_exit(cx));
+        })
+        .unwrap();
+
+        // Reopen app -> pending items hydrate from UploadQueue
+        mock_s3.set_down(false);
+        let (handle2, app2) = open_naoi_window_with_services(cx, dirs.clone(), creds.clone());
+
+        cx.update_window(handle2.into(), |_, window, cx| {
+            app2.update(cx, |this, cx| {
+                this.set_right_sidebar_tab(RightSidebarTab::S3, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("s3-item-status", 0usize)).label(),
+                Some("失败")
+            );
+            assert_eq!(
+                window.find(("s3-item-status", 1usize)).label(),
+                Some("失败")
+            );
+            assert!(window.find("s3-retry-all-btn").visible());
+
+            // Retry single item at index 0
+            window.click(("s3-retry-btn", 0usize), cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle2.into(), Duration::from_secs(5), |_, cx| {
+            app2.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = queue.pending_count().unwrap() == 1;
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+
+        // Retry remaining failed item via 重试全部
+        cx.update_window(handle2.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("s3-retry-all-btn").visible());
+            window.click("s3-retry-all-btn", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle2.into(), Duration::from_secs(5), |window, cx| {
+            app2.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = queue.pending_count().unwrap() == 0
+                && window.try_find("s3-retry-all-btn").is_none();
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(mock_s3.object_count(), 2);
+
+        // Verify removing a failed item clears it from both panel and UploadQueue
+        mock_s3.set_down(true);
+        cx.update_window(handle2.into(), |_, window, cx| {
+            app2.update(cx, |this, cx| {
+                this.upload_paths_to_s3(vec![img3.clone()], cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle2.into(), Duration::from_secs(5), |window, cx| {
+            app2.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("失败"));
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(queue.pending_count().unwrap(), 1);
+
+        cx.update_window(handle2.into(), |_, window, cx| {
+            window.click(("s3-remove-btn", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(queue.pending_count().unwrap(), 0);
+            assert!(window.try_find("s3-retry-all-btn").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn local_editor_paste_stays_local_while_s3_panel_uploads_to_s3_and_reflects_s3_paste(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::write(
+            root.join("2026-12-04-mix.md"),
+            "---\ntitle: Mix Mode\n---\n\nBody\n",
+        )
+        .unwrap();
+
+        let img_dir = tempfile::tempdir().unwrap();
+        let panel_img = img_dir.path().join("panel-direct.png");
+        fs::write(&panel_img, minimal_1x1_png()).unwrap();
+
+        let mock_s3 = MockS3Server::start();
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        let png = minimal_1x1_png();
+        let clip_img = GpuiImage::from_bytes(GpuiImageFormat::Png, png);
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-mix.md", Some(window), cx);
+            });
+            window.click("right-tab-s3", cx);
+            // Configure S3 credentials and endpoint while leaving image_mode as Local
+            window.click("s3-open-settings-btn", cx);
+            configure_s3_via_modal(window, &mock_s3.addr, cx);
+            assert_eq!(
+                app.read(cx).settings().image_mode,
+                naoi_store::ImageMode::Local
+            );
+
+            // 1. Editor paste in Local mode saves locally without touching S3
+            cx.write_to_clipboard(ClipboardItem::new_image(&clip_img));
+            window.click("naoi-editor", cx);
+            window.press("secondary-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                app.read(cx)
+                    .editor()
+                    .read(cx)
+                    .text()
+                    .contains("./2026-12-04-mix/")
+            );
+            assert_eq!(mock_s3.object_count(), 0);
+            assert!(app.read(cx).s3_panel_items().is_empty());
+
+            // 2. Manual upload on 图床 panel ALWAYS uploads to S3 even though image_mode is Local
+            app.update(cx, |this, cx| {
+                this.upload_paths_to_s3(vec![panel_img.clone()], cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("已上传"));
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+        assert_eq!(mock_s3.object_count(), 1);
+
+        // 3. Switch editor image_mode to S3 and paste -> real-time reflection in 图床 panel
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("s3-open-settings-btn", cx);
+            window.click("settings-image-mode-s3", cx);
+            window.click("settings-save-btn", cx);
+
+            cx.write_to_clipboard(ClipboardItem::new_image(&clip_img));
+            window.click("naoi-editor", cx);
+            window.press("enter", cx);
+            window.press("secondary-v", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).s3_panel_items().len(), 2);
+            assert_eq!(
+                window.find(("s3-queue-item", 0usize)).label(),
+                Some("粘贴图片.png")
+            );
+        })
+        .unwrap();
+
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+            app.update(cx, |this, cx| this.poll_background_events(cx));
+            let ready = window
+                .try_find(("s3-item-status", 0usize))
+                .is_some_and(|s| s.label() == Some("已复用"))
+                && app
+                    .read(cx)
+                    .editor()
+                    .read(cx)
+                    .text()
+                    .contains("https://cdn.example.com/");
+            if !ready {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ready
+        })
+        .await;
+    }
+}
