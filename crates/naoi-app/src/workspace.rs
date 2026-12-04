@@ -13,7 +13,11 @@ use crate::frontmatter_card::{FrontMatterCardCallbacks, FrontMatterCardState};
 use crate::overlay::{CommandId, OverlayMode, OverlayState};
 use crate::remote_dialog::{
     ConnectDialogState, DROPPED_CLOSE, DROPPED_LABEL, DROPPED_RECONNECT, STATUS_CONNECTING,
-    failure_text,
+    failure_text, forgot_text,
+};
+use crate::remote_passwords::{
+    MemoryPasswordStore, PasswordPlan, PasswordStore, connect_with_saved_password,
+    default_password_store, password_key,
 };
 use crate::settings_modal::SettingsModalState;
 use gpui_kit::{
@@ -436,6 +440,7 @@ pub struct NaoiApp {
     connecting: Option<PendingConnect>,
     connect_dialog: ConnectDialogState,
     connector: Connector,
+    password_store: Arc<dyn PasswordStore>,
     remote_dropped: bool,
     dropped_dismissed: bool,
     remote_disk_content: Option<String>,
@@ -502,7 +507,14 @@ impl NaoiApp {
         cred_store: Arc<dyn CredentialStore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_connector(window, app_dirs, cred_store, default_connector(), cx)
+        Self::new_with_remote_services(
+            window,
+            app_dirs,
+            cred_store,
+            default_connector(),
+            default_password_store(),
+            cx,
+        )
     }
 
     /// Like [`Self::new_with_services`] with a custom way to open ssh connections. A remote
@@ -512,6 +524,19 @@ impl NaoiApp {
         app_dirs: AppDirs,
         cred_store: Arc<dyn CredentialStore>,
         connector: Connector,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let passwords: Arc<dyn PasswordStore> = Arc::new(MemoryPasswordStore::new());
+        Self::new_with_remote_services(window, app_dirs, cred_store, connector, passwords, cx)
+    }
+
+    /// Like [`Self::new_with_connector`] with a custom place to remember ssh passwords.
+    pub fn new_with_remote_services(
+        window: &mut Window,
+        app_dirs: AppDirs,
+        cred_store: Arc<dyn CredentialStore>,
+        connector: Connector,
+        password_store: Arc<dyn PasswordStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = AppSettings::load(&app_dirs).unwrap_or_default();
@@ -639,6 +664,7 @@ impl NaoiApp {
             connecting: None,
             connect_dialog,
             connector,
+            password_store,
             remote_dropped: false,
             dropped_dismissed: false,
             remote_disk_content: None,
@@ -3803,6 +3829,47 @@ impl NaoiApp {
         }
     }
 
+    fn toggle_remember_password(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_dialog.remember_password = !self.connect_dialog.remember_password;
+        cx.notify();
+    }
+
+    fn forget_connect_password(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.connect_dialog.host(cx);
+        self.forget_remote_password(&host, cx);
+    }
+
+    /// Removes the remembered password for `target_text` from the keychain.
+    pub fn forget_remote_password(&mut self, target_text: &str, cx: &mut Context<Self>) {
+        let Some(key) = password_key(target_text) else {
+            self.connect_dialog.notice = None;
+            self.connect_dialog.error = Some(failure_text("请先填写主机"));
+            cx.notify();
+            return;
+        };
+        let store = Arc::clone(&self.password_store);
+        let key_for_thread = key.clone();
+        // The keychain can take a moment (or show a prompt); keep it off the UI thread.
+        std::thread::spawn(move || {
+            if let Err(err) = store.delete(&key_for_thread) {
+                eprintln!("naoi: forget password for {key_for_thread}: {err:#}");
+            }
+        });
+        self.connect_dialog.error = None;
+        self.connect_dialog.notice = Some(forgot_text(&key));
+        cx.notify();
+    }
+
+    /// True when a password for `target_text` is in the password store. Reads the keychain.
+    pub fn has_saved_remote_password(&self, target_text: &str) -> bool {
+        password_key(target_text)
+            .is_some_and(|key| matches!(self.password_store.get(&key), Ok(Some(_))))
+    }
+
+    pub fn connect_dialog_notice(&self) -> Option<&str> {
+        self.connect_dialog.notice.as_deref()
+    }
+
     fn pick_recent_connect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.open_recent(index, window, cx);
     }
@@ -3856,6 +3923,11 @@ impl NaoiApp {
                 })
                 .collect();
         }
+        let plan = PasswordPlan {
+            key: password_key(&target_text),
+            typed: password.is_some(),
+            remember: self.connect_dialog.remember_password,
+        };
         opts.password = password;
 
         self.connect_attempt += 1;
@@ -3867,13 +3939,14 @@ impl NaoiApp {
             restore,
         });
         let connector = Arc::clone(&self.connector);
+        let passwords = Arc::clone(&self.password_store);
         spawn_connect(
             attempt,
             self.backend_tx.clone(),
             folder,
             self.settings.custom_ignore_patterns.clone(),
             true,
-            move || connector(opts),
+            move || connect_with_saved_password(&*passwords, plan, opts, |o| connector(o)),
         );
         cx.notify();
     }
@@ -5400,6 +5473,8 @@ impl Render for NaoiApp {
             Self::close_connect_dialog,
             Self::submit_connect_dialog,
             Self::pick_recent_connect,
+            Self::toggle_remember_password,
+            Self::forget_connect_password,
             cx,
         );
 

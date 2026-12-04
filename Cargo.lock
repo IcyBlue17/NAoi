@@ -6064,6 +6064,7 @@ dependencies = [
  "gix",
  "gpui-kit",
  "jiff",
+ "keyring-core",
  "naoi-editor",
  "naoi-md",
  "naoi-remote",
