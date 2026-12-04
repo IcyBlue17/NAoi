@@ -934,10 +934,15 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .flex_1()
                                         .min_w_0()
+                                        .overflow_hidden()
                                         .child(shape)
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(12.0))
                                                 .text_color(if is_selected {
                                                     palette.accent
@@ -1427,7 +1432,7 @@ fn render_s3_tab_body<V: gpui_kit::Render>(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(11.5))
                             .text_color(palette.text)
                             .child(item.file_name.clone()),
@@ -1473,7 +1478,7 @@ fn render_s3_tab_body<V: gpui_kit::Render>(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(palette.text_muted)
-                                .overflow_hidden()
+                                .truncate()
                                 .child(short_url),
                         )
                         .child(
@@ -1596,7 +1601,7 @@ fn render_s3_tab_body<V: gpui_kit::Render>(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(palette.text_muted)
-                                .overflow_hidden()
+                                .truncate()
                                 .child(short_url),
                         ),
                 )
