@@ -151,6 +151,15 @@ pub struct AppState {
     pub right_sidebar_open: bool,
     /// Recently opened folders, newest first.
     pub recent: Vec<RecentLocation>,
+    /// Set when the last open folder was on a remote host; `last_folder` is empty then.
+    pub last_remote: Option<RemoteFolder>,
+}
+
+/// A folder on a remote host, as typed by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFolder {
+    pub target: String,
+    pub folder: String,
 }
 
 /// Maximum number of entries kept in [`AppState::recent`].
@@ -184,6 +193,7 @@ impl Default for AppState {
             left_sidebar_open: true,
             right_sidebar_open: true,
             recent: Vec::new(),
+            last_remote: None,
         }
     }
 }
@@ -218,6 +228,29 @@ pub struct AppSettings {
     pub image_mode: ImageMode,
     pub local_image_dir_template: String,
     pub s3: S3Config,
+    /// Per host options for remote editing, matched by `target` when connecting.
+    pub remote_hosts: Vec<RemoteHostSettings>,
+}
+
+/// Options for one remote host in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteHostSettings {
+    /// Same text the user types in the connect dialog, for example `user@example.com:22`.
+    pub target: String,
+    /// Existing server binary on the remote host; skips the download.
+    pub server_path: Option<String>,
+    pub port_forwards: Vec<PortForwardSetting>,
+}
+
+/// One port forward. Same shape as `naoi_remote::PortForward`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardSetting {
+    pub remote_port: u16,
+    #[serde(default)]
+    pub local_port: Option<u16>,
+    #[serde(default)]
+    pub remote_host: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -231,11 +264,18 @@ impl Default for AppSettings {
             image_mode: ImageMode::Local,
             local_image_dir_template: "./{article_stem}".to_string(),
             s3: S3Config::default(),
+            remote_hosts: Vec::new(),
         }
     }
 }
 
 impl AppSettings {
+    /// Settings entry whose `target` equals `target` (ignoring surrounding spaces).
+    pub fn remote_host(&self, target: &str) -> Option<&RemoteHostSettings> {
+        let wanted = target.trim();
+        self.remote_hosts.iter().find(|h| h.target.trim() == wanted)
+    }
+
     pub fn load(dirs: &AppDirs) -> Result<Self> {
         load_settings(dirs)
     }
@@ -332,5 +372,47 @@ mod recent_tests {
                 path: "/d10".into()
             }
         );
+    }
+
+    #[test]
+    fn old_settings_and_state_files_still_load() {
+        let old_settings = r#"{"theme_mode":"night","custom_ignore_patterns":["a"]}"#;
+        let settings: AppSettings = serde_json::from_str(old_settings).unwrap();
+        assert!(settings.remote_hosts.is_empty());
+        let old_state = r#"{"last_folder":"/x","cursor_byte_offset":3}"#;
+        let state: AppState = serde_json::from_str(old_state).unwrap();
+        assert!(state.last_remote.is_none());
+        assert_eq!(state.last_folder, Some(PathBuf::from("/x")));
+    }
+
+    #[test]
+    fn remote_hosts_parse_documented_shape() {
+        let json = r#"{"remote_hosts":[
+            {"target":"user@example.com:22","server_path":null,
+             "port_forwards":[{"remote_port":1313},
+                {"remote_port":4000,"local_port":14000,"remote_host":"localhost"}]}]}"#;
+        let settings: AppSettings = serde_json::from_str(json).unwrap();
+        let host = settings.remote_host(" user@example.com:22 ").unwrap();
+        assert_eq!(host.server_path, None);
+        assert_eq!(host.port_forwards.len(), 2);
+        assert_eq!(host.port_forwards[0].local_port, None);
+        assert_eq!(host.port_forwards[1].local_port, Some(14000));
+        assert!(settings.remote_host("other").is_none());
+        let back: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn last_remote_round_trips() {
+        let state = AppState {
+            last_remote: Some(RemoteFolder {
+                target: "me@h".into(),
+                folder: "~/blog".into(),
+            }),
+            ..AppState::default()
+        };
+        let back: AppState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back, state);
     }
 }

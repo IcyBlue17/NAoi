@@ -4,7 +4,7 @@ pub mod watcher;
 pub mod workspace;
 
 pub use config::{
-    AppDirs, AppSettings, AppState, ImageMode, MAX_RECENT_LOCATIONS, RecentLocation, S3Config,
+    AppDirs, AppSettings, AppState, ImageMode, MAX_RECENT_LOCATIONS, PortForwardSetting, RecentLocation, RemoteFolder, RemoteHostSettings, S3Config,
     ThemeSetting, load_settings, load_state, save_settings, save_state,
 };
 pub use version::{

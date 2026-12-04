@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 const EDITOR_CONTEXT: &str = "NaoiEditor";
 const DEFAULT_PLACEHOLDER: &str = "今天想写点什么";
@@ -74,6 +75,9 @@ pub mod actions {
         ]
     );
 }
+
+/// Reads the bytes of an image file for the editor.
+pub type ImageLoader = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Visual styling parameters passed to [`NaoiEditor`].
 #[derive(Clone, Debug, PartialEq)]
@@ -493,6 +497,22 @@ impl NaoiEditor {
         if changed {
             self.after_programmatic_edit(true, cx);
         }
+    }
+
+    /// Replaces how image files are read. `None` reads from the local disk. The loader is
+    /// called from the layout pass, so it must return quickly; return `None` while the bytes
+    /// are not available yet and call [`Self::invalidate_image_cache`] once they are.
+    pub fn set_image_loader(&mut self, loader: Option<ImageLoader>, cx: &mut Context<Self>) {
+        self.layout.set_image_loader(loader);
+        self.layout.mark_dirty();
+        cx.notify();
+    }
+
+    /// Forgets decoded local images so the next layout pass loads them again.
+    pub fn invalidate_image_cache(&mut self, cx: &mut Context<Self>) {
+        self.layout.clear_local_image_cache();
+        self.layout.mark_dirty();
+        cx.notify();
     }
 
     /// Sets the directory of the active article for resolving relative image paths.

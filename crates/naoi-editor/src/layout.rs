@@ -6,7 +6,7 @@ use crate::live::{
 };
 use crate::math::{CachedMath, MathRenderCache};
 use crate::model::EditorModel;
-use crate::{EditorStyle, FindReplaceState, ImageUploadStatus};
+use crate::{EditorStyle, FindReplaceState, ImageLoader, ImageUploadStatus};
 use gpui_kit::{
     App, BorderStyle, Bounds, Corners, Edges, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
     Image as GpuiImage, ImageFormat as GpuiImageFormat, ImgResourceLoader, PathBuilder, Pixels,
@@ -297,6 +297,7 @@ pub(crate) struct EditorLayout {
     pub(crate) image_retry_hitboxes: Vec<ImageRetryHitbox>,
     pub(crate) gutter_hitboxes: Vec<GutterHitbox>,
     local_image_cache: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    image_loader: Option<ImageLoader>,
     remote_image_sizes: HashMap<String, Size<Pixels>>,
     dirty: bool,
     last_revision: u64,
@@ -324,6 +325,7 @@ impl EditorLayout {
             image_retry_hitboxes: Vec::new(),
             gutter_hitboxes: Vec::new(),
             local_image_cache: HashMap::new(),
+            image_loader: None,
             remote_image_sizes: HashMap::new(),
             dirty: true,
             last_revision: u64::MAX,
@@ -344,6 +346,11 @@ impl EditorLayout {
     }
 
     pub(crate) fn clear_local_image_cache(&mut self) {
+        self.local_image_cache.clear();
+    }
+
+    pub(crate) fn set_image_loader(&mut self, loader: Option<ImageLoader>) {
+        self.image_loader = loader;
         self.local_image_cache.clear();
     }
 
@@ -1102,7 +1109,7 @@ impl EditorLayout {
                     if let Some(cached) = self.local_image_cache.get(p) {
                         return cached.clone();
                     }
-                    let decoded = load_local_image_sync(p, cx);
+                    let decoded = load_local_image_sync(p, self.image_loader.as_ref(), cx);
                     self.local_image_cache.insert(p.clone(), decoded.clone());
                     decoded
                 });
@@ -3436,7 +3443,11 @@ fn resolve_relative_path(article_dir: Option<&Path>, src: &str) -> PathBuf {
     }
 }
 
-fn load_local_image_sync(path: &Path, cx: &App) -> Option<Arc<RenderImage>> {
+fn load_local_image_sync(
+    path: &Path,
+    loader: Option<&ImageLoader>,
+    cx: &App,
+) -> Option<Arc<RenderImage>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -3452,7 +3463,10 @@ fn load_local_image_sync(path: &Path, cx: &App) -> Option<Arc<RenderImage>> {
         "ico" => GpuiImageFormat::Ico,
         _ => return None,
     };
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = match loader {
+        Some(load) => load(path)?,
+        None => std::fs::read(path).ok()?,
+    };
     let gpui_img = GpuiImage::from_bytes(format, bytes);
     gpui_img.to_image_data(cx.svg_renderer()).ok()
 }
