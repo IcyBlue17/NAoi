@@ -1,5 +1,5 @@
-//! Writes every panic to a log file, so a crash in a release build (symbols stripped)
-//! still says which thread panicked, where, and why.
+// Writes every panic to a log file, so a crash in a release build (symbols stripped)
+// still says which thread panicked, where, and why.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
