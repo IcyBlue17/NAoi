@@ -7,7 +7,7 @@ use gix::date::parse::TimeBuf;
 use gix::object::tree::EntryKind;
 use naoi_md::{DateSource, TitleSource};
 use naoi_store::{
-    AppDirs, AppSettings, AppState, ArticleQuery, DraftFilter, ImageMode, S3Config,
+    AppDirs, AppSettings, AppState, ArticleQuery, DraftFilter, IgnoreMatcher, ImageMode, S3Config,
     SNAPSHOT_REF, SelfSaveTracker, SnapshotTrigger, StorageMode, TAG_REF_PREFIX, ThemeSetting,
     TimelineGroup, VersionKind, VersionStore, WorkspaceEvent, WorkspaceWatcher, atomic_write,
     collect_categories, collect_tags, filter_articles, folder_hash, group_articles_by_month,
@@ -990,3 +990,32 @@ fn prefix_scan_bounds_and_version_store_edge_cases() {
     assert_eq!(tracked_blob_after.data, b"committed tracked v1\n");
 }
 
+#[test]
+fn dir_only_ignore_rules_match_descendant_files_and_skip_same_named_files() {
+    let ws_tmp = tempdir().expect("temp workspace");
+    let matcher = IgnoreMatcher::from_folder(
+        ws_tmp.path(),
+        &[
+            "ignored/".to_string(),
+            "/nested/cache/".to_string(),
+            "/root_only/".to_string(),
+        ],
+    );
+
+    assert!(!matcher.is_ignored("ignored", false));
+    assert!(matcher.is_ignored("ignored", true));
+    assert!(matcher.is_ignored("ignored/skip.md", false));
+    assert!(matcher.is_ignored("deep/ignored/skip.md", false));
+    assert!(!matcher.is_ignored("deep/ignored", false));
+
+    assert!(!matcher.is_ignored("nested/cache", false));
+    assert!(matcher.is_ignored("nested/cache", true));
+    assert!(matcher.is_ignored("nested/cache/skip.md", false));
+    assert!(matcher.is_ignored("nested/cache/sub/skip.md", false));
+    assert!(!matcher.is_ignored("other/nested/cache/skip.md", false));
+
+    assert!(!matcher.is_ignored("root_only", false));
+    assert!(matcher.is_ignored("root_only", true));
+    assert!(matcher.is_ignored("root_only/skip.md", false));
+    assert!(!matcher.is_ignored("sub/root_only/skip.md", false));
+}

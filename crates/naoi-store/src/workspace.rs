@@ -144,25 +144,17 @@ impl IgnoreRule {
     }
 
     fn matches(&self, rel_path: &str, is_dir: bool) -> bool {
-        if self.dir_only && !is_dir {
-            return false;
-        }
         let norm = rel_path.trim_matches('/');
         if norm.is_empty() {
             return false;
         }
 
         if self.anchored || self.has_slash {
-            if glob_match(&self.pattern, norm) {
+            if (!self.dir_only || is_dir) && glob_match(&self.pattern, norm) {
                 return true;
             }
-            if is_dir || !self.dir_only {
-                let prefix_pat = format!("{}/**", self.pattern.trim_end_matches('/'));
-                if glob_match(&prefix_pat, norm) {
-                    return true;
-                }
-            }
-            false
+            let prefix_pat = format!("{}/*/**", self.pattern.trim_end_matches('/'));
+            glob_match(&prefix_pat, norm)
         } else {
             let segments: Vec<&str> = norm.split('/').collect();
             for (idx, seg) in segments.iter().enumerate() {
