@@ -307,7 +307,7 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 
 第 0 步已确认文案清单（遵守 0.2 节）：
 
-`文章`、`尚未打开文件夹`、`打开文件夹`、`版本`、`暂无版本`、`选择或新建一篇文章`、`今天想写点什么`、`已保存`、`保存中`、`输入命令`、`搜索文章`。
+`文章`、`尚未打开文件夹`、`打开文件夹`、`版本`、`暂无版本`、`选择或新建一篇文章`、`今天想写点什么`、`已保存`、`保存中`、`输入命令`、`搜索文章`。远程开发的文案见 12.3 节。
 
 后续步骤新增文案在实现前继续列出确认。
 
@@ -474,3 +474,54 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 - `.github/workflows/ci.yml` 在每次提交和 PR 时运行 `linux-check`（反 AI 腔与依赖许可检查、`clippy`、工作区测试、Xvfb 无头启动测试）以及 `macos-arm64-dmg`（仅构建 Apple Silicon `aarch64-apple-darwin` 发行包与 `.dmg` 镜像，推送 `v*` 标签时自动发布 GitHub Release）。
 - `scripts/package-macos-dmg.sh` 结合 `macos/Info.plist` 与 `assets/icons/NAoi.png` 生成 `NAoi.app` 和压缩 `.dmg`，固定包标识为 `io.github.icyblue17.naoi` 并绑定签名证书叶节点 SHA-1 指纹，避免 macOS 钥匙串权限在升级后失效；签名凭据仅保存在 GitHub Secrets（`MACOS_SIGNING_CERT_P12`、`MACOS_SIGNING_CERT_PASSWORD` 或可选 `APPLE_DEV_ID_*` 与公证凭据），不写入仓库。
 
+
+---
+
+## 12. 远程开发
+
+通过 ssh 打开远程机器上的文件夹，编辑方式和本地一样。入口：菜单 `文件` 里的 `连接远程主机…`、命令面板、没有打开文件夹时的 `连接远程主机` 按钮。
+
+### 12.1 决定
+
+- 连接用内置的 `russh`（纯 Rust，`ring` 后端），不调用系统的 `ssh`。认证顺序：ssh-agent，`~/.ssh/config` 里的 `IdentityFile` 与默认私钥（未加密的），最后是密码。密码只在认证失败后输入，不保存。
+- 读取 `~/.ssh/config` 的 `Host`、`HostName`、`User`、`Port`、`IdentityFile`，主机别名可以直接填。
+- `~/.ssh/known_hosts` 采用 accept-new：没见过的主机自动记下，指纹变了拒绝连接。
+- 远程服务端是 `naoi-server`（`crates/naoi-server`，不依赖 GPUI）。第一次连接时由远程机器自己用 `curl`（没有就用 `wget`）从 GitHub Release 下载到 `~/.naoi_server/naoi-server-<版本>`，之后直接使用。只提供 Linux x86_64 和 aarch64，其他系统提示 `远程系统不支持`。
+- 协议是 4 字节大端长度加 JSON，经 ssh 的 exec 通道走远程进程的 stdin 和 stdout，stderr 留给日志。握手时检查协议版本。
+- 数据都在远程：索引缓存、非 git 文件夹的版本库、git 仓库、文件监听。本机只放界面状态和设置。
+- 图片：本地模式下粘贴的图片发给服务端，存到远程文章旁边。S3 模式不变，在本机上传，密钥在本机钥匙串。导出 HTML 写到本机，对话框默认在用户主目录。
+- 编辑器显示远程图片时通过服务端读取，并在内存里缓存，读取期间先不显示图片。
+- 端口转发只能在 `settings.json` 的 `remote_hosts` 里写，连上后自动转发，界面上没有面板。`local_port` 默认等于 `remote_port`，`remote_host` 默认 `localhost`，本地端口被占用只报告该条失败，不影响连接。设置界面没有对应控件。
+
+```json
+"remote_hosts": [
+  {
+    "target": "user@example.com:22",
+    "server_path": null,
+    "port_forwards": [
+      { "remote_port": 1313 },
+      { "remote_port": 4000, "local_port": 14000, "remote_host": "localhost" }
+    ]
+  }
+]
+```
+
+连接时按 `target` 文本匹配（也接受解析后相同的写法）。`server_path` 不为空时跳过下载，直接运行该路径的服务端，开发和测试用。
+
+### 12.2 应用里的结构
+
+- `crates/naoi-app/src/backend.rs`：`Backend` 分为 `Local` 和 `Remote`。`Local` 直接调用 `VersionStore` 与 `WorkspaceWatcher`，行为与以前一致。`Remote` 把请求交给一个工作线程，按提交顺序逐个发给服务端，界面线程不等待网络。结果以 `BackendEvent` 返回，由 `poll_background_events` 取走，和监听事件、S3 上传消息走同一个轮询。
+- 打开文章、保存、版本标记与恢复、新建文章、粘贴图片、时间线、索引刷新、文件监听事件、图片读取都是异步的。保存先更新界面状态，失败时在状态提示里显示 `保存失败：<原因>` 并保留未保存标记。
+- 断线检测：轮询 `is_connected()`，断开后顶部显示 `远程连接已断开` 加 `重新连接` 与 `关闭`，样式同外部修改冲突条。`断开远程连接` 菜单项在已连接时可用。
+- 状态：`state.json` 的 `last_remote` 记录上次的远程目标与文件夹，重新打开应用时自动重连；连接失败时打开连接对话框并显示原因。`recent` 里的远程项点击后直接连接。
+- 标题栏：连接中右侧显示 `连接中`，路径显示为 `主机 › 文件夹 › 文章`。
+
+### 12.3 新增文案
+
+`连接远程主机`、`断开远程连接`、`主机`（占位 `user@host`）、`远程文件夹`（占位 `~/blog`）、`密码`、`连接`、`连接中`、`连接失败：<原因>`、`远程连接已断开`、`重新连接`、`关闭`、`保存失败：<原因>`。
+
+### 12.4 测试
+
+- `naoi-remote` 的服务端逻辑与协议有单元测试。
+- `naoi-app` 用进程内的假远程（`Handler` 加回环传输，不走 ssh）跑打开、编辑与自动保存、版本标记与恢复、外部修改事件、新建文章、图片保存、断线条、密码重试、设置匹配和重启重连。
+- 真实 ssh 的端到端测试带 `#[ignore]`，设置 `NAOI_TEST_SSH_TARGET` 和 `NAOI_TEST_SERVER_PATH` 后用 `cargo test -p naoi-remote -- --ignored` 运行。

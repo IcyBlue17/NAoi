@@ -25,6 +25,8 @@ pub const CMD_TOGGLE_OUTLINE: &str = "切换大纲";
 pub const CMD_EXPORT_HTML: &str = "导出 HTML";
 pub const CMD_COPY_RICH_TEXT: &str = "复制富文本";
 pub const CMD_COMMIT_TO_GIT: &str = "提交到 git";
+pub const CMD_CONNECT_REMOTE: &str = "连接远程主机";
+pub const CMD_DISCONNECT_REMOTE: &str = "断开远程连接";
 
 pub const PLACEHOLDER_COMMAND_PALETTE: &str = "输入命令";
 pub const PLACEHOLDER_ARTICLE_SEARCH: &str = "搜索文章";
@@ -57,6 +59,8 @@ pub enum CommandId {
     ExportHtml,
     CopyRichText,
     CommitToGit,
+    ConnectRemote,
+    DisconnectRemote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +189,20 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         id: CommandId::CommitToGit,
         label: CMD_COMMIT_TO_GIT,
         keywords: "git commit 提交 版本",
+        shortcut_mac: "",
+        shortcut_other: "",
+    },
+    CommandDescriptor {
+        id: CommandId::ConnectRemote,
+        label: CMD_CONNECT_REMOTE,
+        keywords: "remote ssh connect 远程 连接 主机",
+        shortcut_mac: "Cmd+Shift+O",
+        shortcut_other: "Ctrl+Shift+O",
+    },
+    CommandDescriptor {
+        id: CommandId::DisconnectRemote,
+        label: CMD_DISCONNECT_REMOTE,
+        keywords: "remote ssh disconnect 远程 断开 连接",
         shortcut_mac: "",
         shortcut_other: "",
     },

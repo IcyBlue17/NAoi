@@ -6066,6 +6066,7 @@ dependencies = [
  "jiff",
  "naoi-editor",
  "naoi-md",
+ "naoi-remote",
  "naoi-s3",
  "naoi-store",
  "naoi-theme",

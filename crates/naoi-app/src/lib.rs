@@ -1,7 +1,9 @@
+pub mod backend;
 pub mod bars;
 pub mod frontmatter_card;
 pub mod menus;
 pub mod overlay;
+pub mod remote_dialog;
 pub mod settings_modal;
 pub mod workspace;
 
@@ -13,7 +15,7 @@ use std::borrow::Cow;
 
 pub use bars::{ArticleSortMode, ExternalConflict, RightSidebarTab};
 pub use overlay::{
-    CMD_COMMIT_TO_GIT, CMD_COPY_RICH_TEXT, CMD_EXPORT_HTML, CMD_FIND_REPLACE, CMD_NEW_ARTICLE,
+    CMD_COMMIT_TO_GIT, CMD_CONNECT_REMOTE, CMD_COPY_RICH_TEXT, CMD_DISCONNECT_REMOTE, CMD_EXPORT_HTML, CMD_FIND_REPLACE, CMD_NEW_ARTICLE,
     CMD_OPEN_SETTINGS, CMD_SEARCH_ARTICLES, CMD_TAG_VERSION, CMD_TOGGLE_EMPTY_STATE,
     CMD_TOGGLE_FOCUS_MODE, CMD_TOGGLE_LEFT_SIDEBAR, CMD_TOGGLE_OUTLINE,
     CMD_TOGGLE_PARAGRAPH_FOCUS, CMD_TOGGLE_RIGHT_SIDEBAR, CMD_TOGGLE_S3_PANEL,
@@ -2147,5 +2149,375 @@ mod tests {
         render_now(cx, handle);
         cx.dispatch_action(handle.into(), actions::ConnectRemote);
         cx.dispatch_action(handle.into(), actions::DisconnectRemote);
+    }
+
+    // Remote folders: the server logic of naoi-remote runs in this process behind a loopback
+    // transport, so no ssh is involved.
+
+    type SharedTransport = Arc<Mutex<Option<Arc<crate::backend::loopback::LoopbackTransport>>>>;
+
+    fn loopback_connector(
+        remote_data: &Path,
+        slot: SharedTransport,
+        seen: Arc<Mutex<Vec<naoi_remote::ConnectOptions>>>,
+    ) -> workspace::Connector {
+        let dirs = AppDirs::from_base(remote_data);
+        Arc::new(move |opts| {
+            seen.lock().unwrap().push(opts);
+            let transport = crate::backend::loopback::LoopbackTransport::new(dirs.clone())?;
+            *slot.lock().unwrap() = Some(Arc::clone(&transport));
+            Ok(transport as Arc<dyn crate::backend::RemoteTransport>)
+        })
+    }
+
+    fn open_remote_test_window(
+        cx: &mut TestAppContext,
+        app_dirs: AppDirs,
+        connector: workspace::Connector,
+    ) -> (WindowHandle<Root>, Entity<NaoiApp>) {
+        cx.update(|cx| {
+            init_app(cx).expect("app initialization should succeed");
+            let bounds = Bounds::new(Point::default(), size(px(1160.0), px(760.0)));
+            let (window, app) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..default_window_options(cx)
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        NaoiApp::new_with_connector(
+                            window,
+                            app_dirs,
+                            Arc::new(MemoryCredentialStore::new()),
+                            connector,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("test window should open");
+            (window.downcast::<Root>().expect("base root"), app)
+        })
+    }
+
+    /// Polls the app the way the background timer does until `done` holds.
+    fn pump(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        app: &Entity<NaoiApp>,
+        what: &str,
+        done: impl Fn(&NaoiApp, &gpui_kit::App) -> bool,
+    ) {
+        for _ in 0..600 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                app.update(cx, |a, cx| a.poll_background_events(cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+            if cx.update(|cx| done(app.read(cx), cx)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn connect_remote_and_wait(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        app: &Entity<NaoiApp>,
+        folder: &Path,
+    ) {
+        let folder_text = folder.to_string_lossy().into_owned();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect("me@fakehost".into(), folder_text, None, None, cx)
+            })
+        });
+        pump(cx, handle, app, "remote folder to open", |a, _| {
+            a.is_remote_connected() && a.selected_folder().is_some()
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remote_open_edit_save_version_restore_and_external_events(cx: &mut TestAppContext) {
+        let blog = tempfile::tempdir().unwrap();
+        let remote_data = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        let root = blog.path();
+        let doc = "---\ntitle: Remote Post\n---\nFirst line\n";
+        fs::write(root.join("2026-12-04-remote.md"), doc).unwrap();
+
+        let slot: SharedTransport = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let connector = loopback_connector(remote_data.path(), Arc::clone(&slot), Arc::clone(&seen));
+        let dirs = AppDirs::from_base(local_data.path());
+        let (handle, app) = open_remote_test_window(cx, dirs.clone(), connector);
+
+        // Open: title bar shows host, folder and article; the index comes from the server.
+        connect_remote_and_wait(cx, handle, &app, root);
+        let folder_name = fs::canonicalize(root)
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            cx.update(|cx| app.read(cx).titlebar_path_text()),
+            format!("fakehost › {folder_name}")
+        );
+        assert_eq!(cx.update(|cx| app.read(cx).workspace_articles().len()), 1);
+        let state = naoi_store::AppState::load(&dirs).unwrap();
+        assert_eq!(state.last_folder, None);
+        assert_eq!(state.last_remote.unwrap().target, "me@fakehost");
+        assert!(matches!(
+            state.recent[0],
+            naoi_store::RecentLocation::Remote { .. }
+        ));
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_article("2026-12-04-remote.md", Some(window), cx)
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "article to load", |a, cx| {
+            a.current_article_rel_path() == Some("2026-12-04-remote.md")
+                && a.editor().read(cx).text() == doc
+        });
+
+        // Edit and save: the file on the "remote" disk changes.
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "Second line\n", cx);
+                });
+                this.flush_current_article_save(cx);
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "save to reach the remote disk", |_, _| {
+            fs::read_to_string(root.join("2026-12-04-remote.md"))
+                .unwrap()
+                .contains("Second line")
+        });
+
+        // Tag a version, edit again, preview and restore it.
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| this.tag_current_article("初稿", None, cx))
+                .unwrap();
+        })
+        .unwrap();
+        pump(cx, handle, &app, "tagged version in the timeline", |a, _| {
+            a.timeline_sections()
+                .iter()
+                .flat_map(|s| s.entries.iter())
+                .any(|e| e.kind == VersionKind::Tagged)
+        });
+        let tagged = cx.update(|cx| {
+            app.read(cx)
+                .timeline_sections()
+                .iter()
+                .flat_map(|s| s.entries.iter())
+                .find(|e| e.kind == VersionKind::Tagged)
+                .cloned()
+                .unwrap()
+        });
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |ed, cx| {
+                    let end = ed.text().len();
+                    ed.insert_markdown_at(end, "Third line\n", cx);
+                });
+                this.flush_current_article_save(cx);
+                this.preview_version(&tagged, cx);
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "version preview", |a, cx| {
+            a.editor().read(cx).is_version_diff_active()
+        });
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| this.restore_previewed_version(None, cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "restore", |a, cx| {
+            !a.editor().read(cx).is_version_diff_active()
+                && !a.editor().read(cx).text().contains("Third line")
+        });
+        let on_disk = fs::read_to_string(root.join("2026-12-04-remote.md")).unwrap();
+        assert!(on_disk.contains("Second line") && !on_disk.contains("Third line"));
+
+        // The watcher on the remote side reports changes made by someone else.
+        let external = "---\ntitle: Remote Post\n---\nChanged elsewhere\n";
+        fs::write(root.join("2026-12-04-remote.md"), external).unwrap();
+        fs::write(root.join("2026-12-05-added.md"), "# Added\n").unwrap();
+        pump(cx, handle, &app, "external modification", |a, cx| {
+            a.editor().read(cx).text() == external && a.workspace_articles().len() == 2
+        });
+
+        // New article goes through the server too.
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| this.create_new_article(Some(window), cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "new article", |a, _| {
+            a.workspace_articles().len() == 3
+                && a.current_article_rel_path() != Some("2026-12-04-remote.md")
+                && a.current_article_rel_path().is_some()
+        });
+
+        // Pasted image in local image mode is stored beside the article on the remote side.
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_article("2026-12-04-remote.md", Some(window), cx)
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "reopen article", |a, _| {
+            a.current_article_rel_path() == Some("2026-12-04-remote.md")
+        });
+        cx.update_window(handle.into(), |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.editor().update(cx, |_, cx| {
+                    cx.emit(naoi_editor::EditorEvent::ImagePasteRequested {
+                        bytes: minimal_1x1_png(),
+                        ext: "png".to_string(),
+                        insert_byte_offset: 0,
+                    });
+                });
+            });
+        })
+        .unwrap();
+        pump(cx, handle, &app, "image link in the editor", |a, cx| {
+            a.editor().read(cx).text().contains("![图片](")
+        });
+        let image_dir = root.join("2026-12-04-remote");
+        let saved: Vec<_> = fs::read_dir(&image_dir).unwrap().collect();
+        assert_eq!(saved.len(), 1);
+
+        // Connection loss shows the bar; closing it returns to the empty state.
+        slot.lock().unwrap().as_ref().unwrap().cut();
+        pump(cx, handle, &app, "dropped connection", |a, _| a.is_remote_dropped());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("remote-dropped-bar").visible());
+            assert_eq!(
+                window.find("remote-dropped-label").label(),
+                Some("远程连接已断开")
+            );
+            window.click("remote-dropped-close-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("remote-dropped-bar").is_none());
+        })
+        .unwrap();
+        assert!(cx.update(|cx| app.read(cx).selected_folder().is_none()));
+        assert!(!cx.update(|cx| app.read(cx).is_remote_connected()));
+        let state = naoi_store::AppState::load(&dirs).unwrap();
+        assert!(state.last_remote.is_none());
+        let _ = seen;
+    }
+
+    #[gpui_kit::test]
+    fn remote_connect_dialog_password_retry_settings_and_restart(cx: &mut TestAppContext) {
+        let blog = tempfile::tempdir().unwrap();
+        let remote_data = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("a.md"), "# a\n").unwrap();
+
+        let dirs = AppDirs::from_base(local_data.path());
+        let mut settings = naoi_store::AppSettings::default();
+        settings.remote_hosts.push(naoi_store::RemoteHostSettings {
+            target: "me@fakehost".to_string(),
+            server_path: Some("/opt/naoi-server".to_string()),
+            port_forwards: vec![naoi_store::PortForwardSetting {
+                remote_port: 4000,
+                local_port: Some(14000),
+                remote_host: None,
+            }],
+        });
+        settings.save(&dirs).unwrap();
+
+        let slot: SharedTransport = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inner = loopback_connector(remote_data.path(), Arc::clone(&slot), Arc::clone(&seen));
+        // The first attempt without a password is refused.
+        let connector: workspace::Connector = Arc::new(move |opts| {
+            if opts.password.is_none() {
+                return Err(anyhow::Error::new(naoi_remote::AuthFailed {
+                    user: "me".to_string(),
+                    details: vec!["password".to_string()],
+                    password_tried: false,
+                }));
+            }
+            inner(opts)
+        });
+        let (handle, app) = open_remote_test_window(cx, dirs.clone(), Arc::clone(&connector));
+
+        let folder_text = blog.path().to_string_lossy().into_owned();
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |a, cx| a.open_connect_remote(window, cx));
+            window.render_frame(cx);
+            assert!(window.find("connect-dialog-panel").visible());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect("me@fakehost".into(), folder_text.clone(), None, None, cx)
+            })
+        });
+        assert!(cx.update(|cx| app.read(cx).is_remote_connecting()));
+        pump(cx, handle, &app, "refused attempt", |a, _| {
+            !a.is_remote_connecting() && a.connect_dialog_needs_password()
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("connect-dialog-panel").visible());
+            assert!(window.find("connect-password-input").visible());
+            let err = app.read(cx).connect_dialog_error().unwrap().to_string();
+            assert!(err.starts_with("连接失败："), "{err}");
+            assert_eq!(window.find("connect-error").label(), Some(err.as_str()));
+        })
+        .unwrap();
+
+        // Retry with a password; the settings entry supplies server path and forwards.
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect(
+                    "me@fakehost".into(),
+                    folder_text.clone(),
+                    Some("secret".into()),
+                    None,
+                    cx,
+                )
+            })
+        });
+        pump(cx, handle, &app, "connection with password", |a, _| {
+            a.is_remote_connected() && a.selected_folder().is_some()
+        });
+        assert!(!cx.update(|cx| app.read(cx).is_connect_dialog_open()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| this.open_article("a.md", Some(window), cx));
+        })
+        .unwrap();
+        pump(cx, handle, &app, "article", |a, _| {
+            a.current_article_rel_path() == Some("a.md")
+        });
+        cx.update(|cx| app.update(cx, |this, cx| this.flush_all_on_exit(cx)));
+
+        // A new window with the same data directories reconnects by itself.
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let inner2 = loopback_connector(remote_data.path(), Arc::clone(&slot), Arc::clone(&seen2));
+        let (handle2, app2) = open_remote_test_window(cx, dirs, inner2);
+        pump(cx, handle2, &app2, "automatic reconnect", |a, _| {
+            a.is_remote_connected() && a.current_article_rel_path() == Some("a.md")
+        });
+        let opts = seen2.lock().unwrap();
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].server_path.as_deref(), Some("/opt/naoi-server"));
+        assert_eq!(opts[0].port_forwards.len(), 1);
+        assert_eq!(opts[0].port_forwards[0].local_port, Some(14000));
     }
 }
