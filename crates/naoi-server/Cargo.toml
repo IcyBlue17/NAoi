@@ -1,0 +1,15 @@
+[package]
+name = "naoi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "naoi-server"
+path = "src/main.rs"
+
+[dependencies]
+naoi-remote = { path = "../naoi-remote" }
+naoi-store = { path = "../naoi-store" }
+naoi-md = { path = "../naoi-md" }
+anyhow.workspace = true

@@ -16,7 +16,7 @@ use crate::workspace::{IgnoreMatcher, normalize_rel_path};
 pub const DEFAULT_WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Events emitted by [`WorkspaceWatcher`] after debouncing and ignore filtering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorkspaceEvent {
     FilesChanged {
         rel_paths: Vec<String>,
