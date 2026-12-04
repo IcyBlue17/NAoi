@@ -9,6 +9,7 @@ gpui-kit.workspace = true
 naoi-editor = { path = "../naoi-editor" }
 naoi-md = { path = "../naoi-md" }
 naoi-store = { path = "../naoi-store" }
+naoi-remote = { path = "../naoi-remote" }
 naoi-s3 = { path = "../naoi-s3" }
 naoi-theme = { path = "../naoi-theme" }
 anyhow.workspace = true

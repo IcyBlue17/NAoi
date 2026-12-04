@@ -7,7 +7,7 @@ use gix::date::parse::TimeBuf;
 use gix::object::tree::EntryKind;
 use naoi_md::{DateSource, TitleSource};
 use naoi_store::{
-    AppDirs, AppSettings, AppState, ArticleQuery, DraftFilter, IgnoreMatcher, ImageMode, S3Config,
+    AppDirs, AppSettings, AppState, ArticleQuery, DraftFilter, IgnoreMatcher, ImageMode, PortForwardSetting, RemoteHostSettings, S3Config,
     SNAPSHOT_REF, SelfSaveTracker, SnapshotTrigger, StorageMode, TAG_REF_PREFIX, ThemeSetting,
     TimelineGroup, VersionKind, VersionStore, WorkspaceEvent, WorkspaceWatcher, atomic_write,
     collect_categories, collect_tags, filter_articles, folder_hash, group_articles_by_month,
@@ -315,6 +315,8 @@ fn atomic_write_and_state_settings_persistence_round_trip() {
         scroll_y_offset: 128.5,
         left_sidebar_open: false,
         right_sidebar_open: true,
+        recent: Vec::new(),
+        last_remote: None,
     };
     save_state(&dirs, &state).expect("save state");
     assert!(dirs.state_path().is_file());
@@ -339,6 +341,15 @@ fn atomic_write_and_state_settings_persistence_round_trip() {
             max_edge_px: 1280,
             key_template: "{year}/{hash}.{ext}".to_string(),
         },
+        remote_hosts: vec![RemoteHostSettings {
+            target: "me@host:22".to_string(),
+            server_path: Some("/opt/naoi-server".to_string()),
+            port_forwards: vec![PortForwardSetting {
+                remote_port: 1313,
+                local_port: None,
+                remote_host: None,
+            }],
+        }],
     };
     save_settings(&dirs, &settings).expect("save settings");
     assert!(dirs.settings_path().is_file());

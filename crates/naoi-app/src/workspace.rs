@@ -1,19 +1,28 @@
+use crate::backend::{
+    Backend, BackendEvent, ConnectedRemote, LocalBackend, RemoteBackend, RemoteMsg,
+    RemoteTransport, spawn_connect,
+};
 use crate::bars::{
     ArticleRemoteImage, ArticleSortMode, DisplayMonthSection, ExternalConflict,
     RightSidebarCallbacks, RightSidebarS3Data, RightSidebarTab, S3ItemStatus, S3PanelItem,
     render_conflict_bar, render_find_replace_bar, render_left_sidebar_opened,
     render_outline_popover, render_right_sidebar_content,
 };
+use crate::menus::{ISSUES_URL, MenuState, PROJECT_HOME_URL, apply_menus};
 use crate::frontmatter_card::{FrontMatterCardCallbacks, FrontMatterCardState};
 use crate::overlay::{CommandId, OverlayMode, OverlayState};
+use crate::remote_dialog::{
+    ConnectDialogState, DROPPED_CLOSE, DROPPED_LABEL, DROPPED_RECONNECT, STATUS_CONNECTING,
+    failure_text,
+};
 use crate::settings_modal::SettingsModalState;
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, Font, FontFallbacks, InteractiveElement, IntoElement, KeyBinding,
+    Focusable, Font, FontFallbacks, PromptLevel, InteractiveElement, IntoElement, KeyBinding,
     KeyBindingContextPredicate, MouseMoveEvent, OperatingSystem, ParentElement, PathPromptOptions,
     Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     TestSupportExt, Window,
-    component::input::{InputEvent, InputState},
+    component::{input::{InputEvent, InputState}, menu::AppMenuBar},
     div, ease_in_out, font, prelude::FluentBuilder, px,
 };
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
@@ -28,11 +37,12 @@ use naoi_s3::{
 };
 use naoi_store::{
     AppDirs, AppSettings, AppState, ArticleEntry, ArticleQuery, DraftFilter, IDLE_SNAPSHOT_SECS,
-    ImageMode, S3Config, SnapshotTrigger, StorageMode, ThemeSetting, TimelineSection, VersionEntry,
-    VersionStore, WorkspaceEvent, WorkspaceIndex, WorkspaceWatcher, atomic_write, atomic_write_str,
+    ImageMode, RecentLocation, RemoteFolder, S3Config, SnapshotTrigger, StorageMode, ThemeSetting,
+    TimelineSection, VersionEntry, WorkspaceEvent, WorkspaceIndex, atomic_write, atomic_write_str,
     collect_categories, collect_tags, filter_articles, group_articles_by_month, load_cached_index,
-    normalize_rel_path, scan_workspace,
+    normalize_rel_path, scan_workspace, sort_articles,
 };
+use naoi_remote::{ConnectOptions, PortForward, RemoteClient, RemoteTarget, is_auth_failure};
 use naoi_theme::{NaoiTheme, ResolvedPalette, ThemeMode};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -47,6 +57,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TITLEBAR_HEIGHT_PX: f32 = 38.0;
+pub const TITLEBAR_MENU_WIDTH_PX: f32 = 270.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 220.0;
 pub const STATUSBAR_HEIGHT_PX: f32 = 26.0;
 pub const FOCUS_EDITOR_MAX_WIDTH_PX: f32 = 680.0;
@@ -78,13 +89,42 @@ pub mod actions {
             CloseFindReplace,
             CloseSettings,
             CancelInlinePrompt,
+            CloseConnectDialog,
             HandleEscape,
             OverlaySelectUp,
             OverlaySelectDown,
             OverlayConfirm,
             OverlayCancel,
+            About,
+            OpenFolder,
+            ConnectRemote,
+            DisconnectRemote,
+            CloseWindow,
+            Quit,
+            HideApp,
+            HideOtherApps,
+            ShowAllApps,
+            MinimizeWindow,
+            ZoomWindow,
+            ToggleVersionPanel,
+            ToggleS3Panel,
+            ToggleParagraphFocus,
+            ToggleTypewriterMode,
+            ToggleOutline,
+            ExportHtml,
+            CopyRichText,
+            CommitToGit,
+            OpenProjectHome,
+            ReportIssue,
         ]
     );
+
+    /// Opens entry `index` of the recent locations list.
+    #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+    #[action(namespace = naoi_app, no_json)]
+    pub struct OpenRecent {
+        pub index: usize,
+    }
 }
 
 pub fn register_keybindings(cx: &mut App) {
@@ -114,6 +154,14 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBindingContextPredicate::parse("NaoiFindBar > Input")
             .expect("valid find bar input key context"),
     );
+    let connect_pred = Rc::new(
+        KeyBindingContextPredicate::parse("NaoiConnectDialog")
+            .expect("valid connect dialog key context"),
+    );
+    let connect_input_pred = Rc::new(
+        KeyBindingContextPredicate::parse("NaoiConnectDialog > Input")
+            .expect("valid connect dialog input key context"),
+    );
     let prompt_pred = Rc::new(
         KeyBindingContextPredicate::parse("NaoiInlinePrompt")
             .expect("valid inline prompt key context"),
@@ -132,6 +180,19 @@ pub fn register_keybindings(cx: &mut App) {
         bind("secondary-s", actions::TagVersion, None, cx),
         bind("secondary-f", actions::OpenFindReplace, None, cx),
         bind("secondary-,", actions::OpenSettings, None, cx),
+        bind("secondary-o", actions::OpenFolder, None, cx),
+        bind("secondary-shift-o", actions::ConnectRemote, None, cx),
+        bind("secondary-w", actions::CloseWindow, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-q", actions::Quit, None, cx),
+        #[cfg(not(target_os = "macos"))]
+        bind("ctrl-q", actions::Quit, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-h", actions::HideApp, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("alt-cmd-h", actions::HideOtherApps, None, cx),
+        #[cfg(target_os = "macos")]
+        bind("cmd-m", actions::MinimizeWindow, None, cx),
         bind(
             "secondary-/",
             actions::ToggleSourceMode,
@@ -184,6 +245,8 @@ pub fn register_keybindings(cx: &mut App) {
         bind("escape", actions::OverlayCancel, Some(overlay_pred), cx),
         bind("escape", actions::CloseSettings, Some(settings_input_pred), cx),
         bind("escape", actions::CloseSettings, Some(settings_pred), cx),
+        bind("escape", actions::CloseConnectDialog, Some(connect_input_pred), cx),
+        bind("escape", actions::CloseConnectDialog, Some(connect_pred), cx),
         bind("escape", actions::CloseFindReplace, Some(find_input_pred), cx),
         bind("escape", actions::CloseFindReplace, Some(find_pred), cx),
         bind(
@@ -365,8 +428,22 @@ pub struct NaoiApp {
     pending_extra_subs_refresh: bool,
     pending_focus: Option<PendingFocusTarget>,
 
-    watcher: Option<WorkspaceWatcher>,
-    version_store: Option<VersionStore>,
+    backend: Backend,
+    backend_tx: Sender<BackendEvent>,
+    backend_rx: Receiver<BackendEvent>,
+    backend_generation: u64,
+    connect_attempt: u64,
+    connecting: Option<PendingConnect>,
+    connect_dialog: ConnectDialogState,
+    connector: Connector,
+    remote_dropped: bool,
+    dropped_dismissed: bool,
+    remote_disk_content: Option<String>,
+    pending_open_rel: Option<String>,
+    pending_caret: Option<(String, usize, f32)>,
+    connect_dialog_fill: Option<(String, String)>,
+    pending_password_focus: bool,
+    image_loader_active: bool,
     timeline_sections: Vec<TimelineSection>,
     previewing_version_id: Option<String>,
     external_conflict: Option<ExternalConflict>,
@@ -402,6 +479,10 @@ pub struct NaoiApp {
     last_copied_rich_html: Option<String>,
     exited: bool,
 
+    menu_bar: Entity<AppMenuBar>,
+    menu_state: Option<MenuState>,
+    remote_connected: bool,
+
     extra_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -419,6 +500,18 @@ impl NaoiApp {
         window: &mut Window,
         app_dirs: AppDirs,
         cred_store: Arc<dyn CredentialStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_connector(window, app_dirs, cred_store, default_connector(), cx)
+    }
+
+    /// Like [`Self::new_with_services`] with a custom way to open ssh connections. A remote
+    /// folder from the last session is reconnected through `connector`.
+    pub fn new_with_connector(
+        window: &mut Window,
+        app_dirs: AppDirs,
+        cred_store: Arc<dyn CredentialStore>,
+        connector: Connector,
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = AppSettings::load(&app_dirs).unwrap_or_default();
@@ -483,6 +576,12 @@ impl NaoiApp {
         });
 
         let (upload_tx, upload_rx) = mpsc::channel();
+        let (backend_tx, backend_rx) = mpsc::channel();
+        let connect_dialog = ConnectDialogState::new(window, cx);
+        let host_sub = cx.subscribe(&connect_dialog.host_input, Self::on_connect_input_event);
+        let folder_sub = cx.subscribe(&connect_dialog.folder_input, Self::on_connect_input_event);
+        let password_sub =
+            cx.subscribe(&connect_dialog.password_input, Self::on_connect_input_event);
         let upload_queue = UploadQueue::in_queue_dir(app_dirs.upload_queue_dir())
             .ok()
             .map(Arc::new);
@@ -532,8 +631,22 @@ impl NaoiApp {
             pending_fm_sync: false,
             pending_extra_subs_refresh: false,
             pending_focus: None,
-            watcher: None,
-            version_store: None,
+            backend: Backend::default(),
+            backend_tx,
+            backend_rx,
+            backend_generation: 0,
+            connect_attempt: 0,
+            connecting: None,
+            connect_dialog,
+            connector,
+            remote_dropped: false,
+            dropped_dismissed: false,
+            remote_disk_content: None,
+            pending_open_rel: None,
+            pending_caret: None,
+            connect_dialog_fill: None,
+            pending_password_focus: false,
+            image_loader_active: false,
             timeline_sections: Vec::new(),
             previewing_version_id: None,
             external_conflict: None,
@@ -562,6 +675,9 @@ impl NaoiApp {
             last_exported_html: None,
             last_copied_rich_html: None,
             exited: false,
+            menu_bar: AppMenuBar::new(cx),
+            menu_state: None,
+            remote_connected: false,
             extra_subscriptions: Vec::new(),
             _subscriptions: vec![
                 editor_sub,
@@ -576,6 +692,9 @@ impl NaoiApp {
                 git_prompt_sub,
                 quit_sub,
                 release_sub,
+                host_sub,
+                folder_sub,
+                password_sub,
             ],
         };
 
@@ -596,8 +715,25 @@ impl NaoiApp {
             );
         }
 
+        if state.last_folder.is_none()
+            && let Some(last) = state.last_remote.clone()
+        {
+            app.begin_remote_connect(
+                last.target,
+                last.folder,
+                None,
+                Some((
+                    state.last_article_rel_path.clone(),
+                    state.cursor_byte_offset,
+                    state.scroll_y_offset,
+                )),
+                cx,
+            );
+        }
+
         app.hydrate_s3_panel(cx);
         app.start_background_poller(cx);
+        app.refresh_menus(cx);
         app
     }
 
@@ -728,9 +864,7 @@ impl NaoiApp {
     }
 
     pub fn is_git_repo(&self) -> bool {
-        self.version_store
-            .as_ref()
-            .is_some_and(|vs| vs.storage_mode() == StorageMode::GitRepo)
+        self.backend.storage_mode() == Some(StorageMode::GitRepo)
     }
 
     pub fn last_exported_html(&self) -> Option<&str> {
@@ -767,7 +901,7 @@ impl NaoiApp {
         let canonical = fs::canonicalize(&folder).unwrap_or(folder);
         let index = scan_workspace(&canonical, &self.settings.custom_ignore_patterns, &self.app_dirs)
             .ok();
-        self.setup_opened_folder(canonical, index, None, 0, 0.0, window, cx);
+        self.setup_opened_folder(canonical, index, None, 0, 0.0, None, window, cx);
     }
 
     fn restore_session_folder(
@@ -791,6 +925,7 @@ impl NaoiApp {
             last_article,
             cursor_byte_offset,
             scroll_y_offset,
+            None,
             window,
             cx,
         );
@@ -804,6 +939,7 @@ impl NaoiApp {
         target_article: Option<String>,
         restore_cursor: usize,
         restore_scroll_y: f32,
+        remote_backend: Option<RemoteBackend>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -815,6 +951,17 @@ impl NaoiApp {
         self.all_categories = collect_categories(&index.articles);
         self.workspace_index = Some(index);
         self.selected_folder = Some(folder.clone());
+        match &remote_backend {
+            Some(r) => {
+                self.state.push_recent(RecentLocation::Remote {
+                    target: r.target().to_string(),
+                    folder: r.folder_text().to_string(),
+                });
+            }
+            None => self
+                .state
+                .push_recent(RecentLocation::Local { path: folder.clone() }),
+        }
         self.draft_filter = DraftFilter::All;
         self.tag_filter = None;
         self.current_article_rel_path = None;
@@ -826,22 +973,45 @@ impl NaoiApp {
         self.previewing_version_id = None;
         self.timeline_sections.clear();
 
-        self.version_store = VersionStore::open(&folder, &self.app_dirs).ok();
-        self.watcher =
-            WorkspaceWatcher::new(&folder, self.settings.custom_ignore_patterns.clone()).ok();
+        if let Some(backend) = remote_backend {
+            self.backend = Backend::Remote(backend);
+            self.remote_connected = true;
+            self.remote_dropped = false;
+        } else {
+            self.backend = Backend::Local(Box::new(LocalBackend::open(
+                &folder,
+                &self.app_dirs,
+                &self.settings.custom_ignore_patterns,
+            )));
+            self.remote_connected = false;
+            self.remote_dropped = false;
+        }
+        self.pending_open_rel = None;
+        self.apply_image_loader(cx);
 
         let target_exists = target_article.as_ref().is_some_and(|rel| {
             let norm = normalize_rel_path(Path::new(rel));
-            folder.join(&norm).is_file()
+            if self.backend.is_remote() {
+                self.workspace_articles().iter().any(|a| a.rel_path == norm)
+            } else {
+                folder.join(&norm).is_file()
+            }
         });
 
         if target_exists && let Some(rel) = target_article {
             let norm = normalize_rel_path(Path::new(&rel));
-            self.open_article(&norm, window, cx);
-            self.editor.update(cx, |ed, cx| {
-                ed.set_caret_byte(restore_cursor, cx);
-                ed.set_scroll_offset_y(px(restore_scroll_y), cx);
-            });
+            if self.backend.is_remote() {
+                self.pending_caret = Some((norm.clone(), restore_cursor, restore_scroll_y));
+                self.article_selected = false;
+                self.update_title_segments_from_state(cx);
+                self.open_article(&norm, window, cx);
+            } else {
+                self.open_article(&norm, window, cx);
+                self.editor.update(cx, |ed, cx| {
+                    ed.set_caret_byte(restore_cursor, cx);
+                    ed.set_scroll_offset_y(px(restore_scroll_y), cx);
+                });
+            }
         } else {
             self.article_selected = false;
             self.update_title_segments_from_state(cx);
@@ -869,6 +1039,14 @@ impl NaoiApp {
 
         self.flush_before_article_switch(cx);
 
+        if let Backend::Remote(remote) = &self.backend {
+            if self.pending_open_rel.as_deref() != Some(norm_rel.as_str()) {
+                self.pending_open_rel = Some(norm_rel.clone());
+                remote.load_article(&norm_rel);
+            }
+            return;
+        }
+
         let abs_path = folder.join(&norm_rel);
         let Ok(content) = fs::read_to_string(&abs_path) else {
             return;
@@ -876,14 +1054,27 @@ impl NaoiApp {
 
         let meta = compute_article_meta(&abs_path, &content);
         let diff_base = self
-            .version_store
-            .as_mut()
+            .backend
+            .local_mut()
+            .and_then(|l| l.versions.as_mut())
             .and_then(|vs| vs.latest_tagged_content(&norm_rel).ok().flatten());
 
-        if let Some(ref watcher) = self.watcher {
-            watcher.set_open_file(Some(&norm_rel), Some(&content));
-        }
+        self.backend.set_open_file(Some(&norm_rel), Some(&content));
 
+        self.apply_opened_article(norm_rel, abs_path, content, meta, diff_base, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_opened_article(
+        &mut self,
+        norm_rel: String,
+        abs_path: PathBuf,
+        content: String,
+        meta: ArticleMeta,
+        diff_base: Option<String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.current_article_rel_path = Some(norm_rel.clone());
         self.current_meta = Some(meta.clone());
         self.clean_disk_content = Some(content.clone());
@@ -916,6 +1107,7 @@ impl NaoiApp {
             self.pending_extra_subs_refresh = true;
         }
 
+        self.timeline_sections.clear();
         self.refresh_timeline();
         self.update_title_segments_from_state(cx);
         self.persist_state(cx);
@@ -935,6 +1127,17 @@ impl NaoiApp {
 
         self.flush_before_article_switch(cx);
 
+        if let Backend::Remote(remote) = &self.backend {
+            let recent: Vec<String> = self
+                .workspace_articles()
+                .iter()
+                .take(6)
+                .map(|a| a.rel_path.clone())
+                .collect();
+            remote.create_article(title, recent);
+            return None;
+        }
+
         let articles = self.workspace_articles().to_vec();
         let mut recent_loaded: Vec<(String, Option<String>)> = Vec::new();
         for entry in articles.iter().take(6) {
@@ -947,38 +1150,11 @@ impl NaoiApp {
                 recent_loaded.push((text, fname));
             }
         }
-        let recent_refs: Vec<(&str, Option<&str>)> = recent_loaded
-            .iter()
-            .map(|(txt, fname)| (txt.as_str(), fname.as_deref()))
-            .collect();
-
-        let now = ZonedDateTime::now();
-        let now_str = if recent_refs.is_empty() {
-            format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
-        } else {
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                now.year(),
-                now.month(),
-                now.day(),
-                now.hour(),
-                now.minute(),
-                now.second()
-            )
-        };
-
-        let clean_title = if title.trim().is_empty() {
-            "新文章"
-        } else {
-            title.trim()
-        };
-        let draft = scaffold_new_article_with_filenames(&recent_refs, clean_title, &now_str);
+        let draft = build_new_article_draft(&recent_loaded, title);
         let unique_filename = unique_filename_in_folder(&folder, &draft.filename);
         let abs_path = folder.join(&unique_filename);
 
-        if let Some(ref watcher) = self.watcher {
-            watcher.record_self_save(&unique_filename, &draft.content);
-        }
+        self.backend.record_self_save(&unique_filename, &draft.content);
         if atomic_write_str(&abs_path, &draft.content).is_err() {
             return None;
         }
@@ -1016,7 +1192,12 @@ impl NaoiApp {
         };
         self.flush_current_article_save(cx);
         let content = self.editor.read(cx).text();
-        let Some(ref mut vs) = self.version_store else {
+        if let Backend::Remote(remote) = &self.backend {
+            let name = naoi_store::validate_tag_name(tag_name)?;
+            remote.tag_version(&rel, &content, &name);
+            return Ok(());
+        }
+        let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut()) else {
             anyhow::bail!("版本库未打开");
         };
         vs.tag_version(&rel, &content, tag_name)?;
@@ -1045,7 +1226,11 @@ impl NaoiApp {
             anyhow::bail!("未选择文章");
         };
         self.flush_current_article_save(cx);
-        let Some(ref mut vs) = self.version_store else {
+        if let Backend::Remote(remote) = &self.backend {
+            remote.commit_to_git(&rel, message);
+            return Ok(());
+        }
+        let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut()) else {
             anyhow::bail!("版本库未打开");
         };
         vs.commit_article_to_git(&rel, message)?;
@@ -1065,7 +1250,11 @@ impl NaoiApp {
         let Some(rel) = self.current_article_rel_path.clone() else {
             return;
         };
-        let Some(ref vs) = self.version_store else {
+        if let Backend::Remote(remote) = &self.backend {
+            remote.read_version(&entry.version_id, &rel);
+            return;
+        }
+        let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_ref()) else {
             return;
         };
         let Ok(old_md) = vs.read_version_content(&entry.version_id, &rel) else {
@@ -1094,19 +1283,32 @@ impl NaoiApp {
             return;
         };
         let current_md = self.editor.read(cx).text();
-        let Some(ref mut vs) = self.version_store else {
+        if let Backend::Remote(remote) = &self.backend {
+            remote.restore_version(&rel, &version_id, &current_md);
+            return;
+        }
+        let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut()) else {
             return;
         };
         let Ok(restored) = vs.restore_version(&rel, &version_id, &current_md, true) else {
             return;
         };
 
-        if let Some(ref watcher) = self.watcher {
-            watcher.set_open_file(Some(&rel), Some(&restored));
-        }
+        self.backend.set_open_file(Some(&rel), Some(&restored));
 
         let abs_path = folder.join(&rel);
         let meta = compute_article_meta(&abs_path, &restored);
+        self.apply_restored(rel, restored, meta, window, cx);
+    }
+
+    fn apply_restored(
+        &mut self,
+        rel: String,
+        restored: String,
+        meta: ArticleMeta,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.current_meta = Some(meta.clone());
         self.clean_disk_content = Some(restored.clone());
         self.has_unsaved_edits = false;
@@ -1121,15 +1323,7 @@ impl NaoiApp {
         });
         self.char_count = self.editor.read(cx).char_count();
 
-        if let Some(ref mut index) = self.workspace_index {
-            let _ = index.refresh_article(
-                &rel,
-                &self.settings.custom_ignore_patterns,
-                &self.app_dirs,
-            );
-            self.all_tags = collect_tags(&index.articles);
-            self.all_categories = collect_categories(&index.articles);
-        }
+        self.refresh_index_article(&rel);
 
         if let Some(win) = window {
             let extra = self.fm_card.sync_from_meta(&meta, win, cx);
@@ -1154,13 +1348,20 @@ impl NaoiApp {
             return;
         };
         let abs_path = folder.join(&conflict.rel_path);
-        let meta = compute_article_meta(&abs_path, &conflict.new_disk_content);
+        let meta = self.article_meta(
+            &conflict.rel_path,
+            &abs_path,
+            &conflict.new_disk_content,
+            true,
+        );
 
-        if let Some(ref watcher) = self.watcher {
-            watcher.set_open_file(Some(&conflict.rel_path), Some(&conflict.new_disk_content));
-        }
+        self.backend
+            .set_open_file(Some(&conflict.rel_path), Some(&conflict.new_disk_content));
 
         self.current_meta = Some(meta.clone());
+        if self.backend.is_remote() {
+            self.remote_disk_content = Some(conflict.new_disk_content.clone());
+        }
         self.clean_disk_content = Some(conflict.new_disk_content.clone());
         self.has_unsaved_edits = false;
         self.saving = false;
@@ -1171,15 +1372,7 @@ impl NaoiApp {
         });
         self.char_count = self.editor.read(cx).char_count();
 
-        if let Some(ref mut index) = self.workspace_index {
-            let _ = index.refresh_article(
-                &conflict.rel_path,
-                &self.settings.custom_ignore_patterns,
-                &self.app_dirs,
-            );
-            self.all_tags = collect_tags(&index.articles);
-            self.all_categories = collect_categories(&index.articles);
-        }
+        self.refresh_index_article(&conflict.rel_path);
 
         if let Some(win) = window {
             let extra = self.fm_card.sync_from_meta(&meta, win, cx);
@@ -1229,9 +1422,34 @@ impl NaoiApp {
 
         let content = self.editor.read(cx).text();
         let abs_path = folder.join(&rel);
-        if let Some(ref watcher) = self.watcher {
-            watcher.record_self_save(&rel, &content);
+
+        if let Some(remote) = self.backend.remote()
+            && !remote.is_connected()
+        {
+            // Keep the buffer; it is written after reconnecting.
+            self.has_unsaved_edits = true;
+            self.saving = false;
+            cx.notify();
+            return;
         }
+
+        if self.backend.is_remote() {
+            // The write runs on the worker thread; failures come back as `SaveFailed`.
+            self.clean_disk_content = Some(content.clone());
+            self.has_unsaved_edits = false;
+            self.saving = false;
+            let new_meta = self.article_meta(&rel, &abs_path, &content, true);
+            let meta_changed = self.current_meta.as_ref() != Some(&new_meta);
+            self.current_meta = Some(new_meta);
+            if let Some(remote) = self.backend.remote() {
+                remote.save_article(&rel, &content, meta_changed);
+            }
+            self.persist_state(cx);
+            cx.notify();
+            return;
+        }
+
+        self.backend.record_self_save(&rel, &content);
         if atomic_write_str(&abs_path, &content).is_err() {
             return;
         }
@@ -1240,25 +1458,74 @@ impl NaoiApp {
         self.has_unsaved_edits = false;
         self.saving = false;
 
-        if let Some(ref mut vs) = self.version_store {
-            let _ = vs.record_edit_activity(&rel, &content);
-        }
+        self.backend.record_edit_activity(&rel, &content);
 
         let new_meta = compute_article_meta(&abs_path, &content);
         let meta_changed = self.current_meta.as_ref() != Some(&new_meta);
         self.current_meta = Some(new_meta);
-        if meta_changed && let Some(ref mut index) = self.workspace_index {
+        if meta_changed {
+            self.refresh_index_article(&rel);
+        }
+
+        self.persist_state(cx);
+        cx.notify();
+    }
+
+    /// Refreshes one article of the index. Remote folders answer later through
+    /// `RemoteMsg::ArticleRescanned`.
+    fn refresh_index_article(&mut self, rel: &str) {
+        if let Some(remote) = self.backend.remote() {
+            remote.rescan_article(rel);
+            return;
+        }
+        if let Some(ref mut index) = self.workspace_index {
             let _ = index.refresh_article(
-                &rel,
+                rel,
                 &self.settings.custom_ignore_patterns,
                 &self.app_dirs,
             );
             self.all_tags = collect_tags(&index.articles);
             self.all_categories = collect_categories(&index.articles);
         }
+    }
 
-        self.persist_state(cx);
-        cx.notify();
+    /// Replaces or removes one index entry with the answer of a remote rescan.
+    fn apply_rescanned_article(&mut self, rel: &str, entry: Option<ArticleEntry>) {
+        let Some(index) = self.workspace_index.as_mut() else {
+            return;
+        };
+        index.articles.retain(|a| a.rel_path != rel);
+        if let Some(entry) = entry {
+            index.articles.push(entry);
+        }
+        sort_articles(&mut index.articles);
+        self.all_tags = collect_tags(&index.articles);
+        self.all_categories = collect_categories(&index.articles);
+    }
+
+    /// Metadata of an article. On remote folders the modification time comes from the index
+    /// (or the current time right after a save) because the file is not on this machine.
+    fn article_meta(&self, rel: &str, abs_path: &Path, content: &str, fresh: bool) -> ArticleMeta {
+        if !self.backend.is_remote() {
+            return compute_article_meta(abs_path, content);
+        }
+        let from_index = self
+            .workspace_index
+            .as_ref()
+            .and_then(|i| i.articles.iter().find(|a| a.rel_path == rel))
+            .map(|a| a.modified_epoch_secs);
+        let mtime = from_index.unwrap_or_else(current_epoch_secs);
+        let mut meta = compute_article_meta_at(abs_path, content, Some(mtime));
+        // After a save keep the inferred date, so saving does not change it every time.
+        if fresh
+            && self.current_article_rel_path.as_deref() == Some(rel)
+            && let Some(old) = self.current_meta.as_ref()
+            && old.date_source == Some(DateSource::ModifiedTime)
+            && meta.date_source == Some(DateSource::ModifiedTime)
+        {
+            meta.date = old.date.clone();
+        }
+        meta
     }
 
     pub fn flush_all_on_exit(&mut self, cx: &mut Context<Self>) {
@@ -1269,9 +1536,7 @@ impl NaoiApp {
         if self.has_unsaved_edits {
             self.flush_current_article_save(cx);
         }
-        if let Some(ref mut vs) = self.version_store {
-            let _ = vs.flush_all_pending();
-        }
+        self.backend.flush_all_pending();
         self.persist_state(cx);
     }
 
@@ -1288,32 +1553,31 @@ impl NaoiApp {
         {
             let content = self.editor.read(cx).text();
             let abs_path = folder.join(&rel);
-            if let Some(ref watcher) = self.watcher {
-                watcher.record_self_save(&rel, &content);
-            }
-            if atomic_write_str(&abs_path, &content).is_ok() {
+            if let Some(remote) = self.backend.remote() {
+                remote.save_article(&rel, &content, false);
                 self.clean_disk_content = Some(content.clone());
                 self.has_unsaved_edits = false;
                 self.saving = false;
-                if let Some(ref mut vs) = self.version_store {
-                    let _ = vs.record_edit_activity(&rel, &content);
+            } else {
+                self.backend.record_self_save(&rel, &content);
+                if atomic_write_str(&abs_path, &content).is_ok() {
+                    self.clean_disk_content = Some(content.clone());
+                    self.has_unsaved_edits = false;
+                    self.saving = false;
+                    self.backend.record_edit_activity(&rel, &content);
                 }
             }
         }
-        if let Some(ref mut vs) = self.version_store {
-            let _ = vs.flush_all_pending();
-        }
+        self.backend.flush_all_pending();
         let cursor = self.editor.read(cx).caret_byte();
         let scroll_y: f32 = self.editor.read(cx).scroll_offset_y().into();
-        let state = AppState {
-            last_folder: self.selected_folder.clone(),
-            last_article_rel_path: self.current_article_rel_path.clone(),
-            cursor_byte_offset: cursor,
-            scroll_y_offset: scroll_y,
-            left_sidebar_open: self.left_sidebar.open,
-            right_sidebar_open: self.right_sidebar.open,
-        };
-        let _ = state.save(&self.app_dirs);
+        self.set_last_location();
+        self.state.last_article_rel_path = self.current_article_rel_path.clone();
+        self.state.cursor_byte_offset = cursor;
+        self.state.scroll_y_offset = scroll_y;
+        self.state.left_sidebar_open = self.left_sidebar.open;
+        self.state.right_sidebar_open = self.right_sidebar.open;
+        let _ = self.state.save(&self.app_dirs);
     }
 
     pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -1402,12 +1666,20 @@ impl NaoiApp {
     }
 
     pub fn toggle_s3_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel(RightSidebarTab::S3, cx);
+    }
+
+    pub fn toggle_versions_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel(RightSidebarTab::Versions, cx);
+    }
+
+    fn toggle_right_panel(&mut self, tab: RightSidebarTab, cx: &mut Context<Self>) {
         if self.focus_mode {
             if !self.focus_right_slideout.open {
-                self.right_sidebar_tab = RightSidebarTab::S3;
+                self.right_sidebar_tab = tab;
                 self.set_focus_right_slideout(true, cx);
-            } else if self.right_sidebar_tab != RightSidebarTab::S3 {
-                self.right_sidebar_tab = RightSidebarTab::S3;
+            } else if self.right_sidebar_tab != tab {
+                self.right_sidebar_tab = tab;
                 cx.notify();
             } else {
                 self.set_focus_right_slideout(false, cx);
@@ -1416,10 +1688,10 @@ impl NaoiApp {
         }
 
         if !self.right_sidebar.open {
-            self.right_sidebar_tab = RightSidebarTab::S3;
+            self.right_sidebar_tab = tab;
             self.toggle_right_sidebar(cx);
-        } else if self.right_sidebar_tab != RightSidebarTab::S3 {
-            self.right_sidebar_tab = RightSidebarTab::S3;
+        } else if self.right_sidebar_tab != tab {
+            self.right_sidebar_tab = tab;
             cx.notify();
         } else {
             self.toggle_right_sidebar(cx);
@@ -1559,10 +1831,11 @@ impl NaoiApp {
         });
 
         if ignores_changed {
-            if let Some(ref watcher) = self.watcher {
-                watcher.update_ignore_patterns(self.settings.custom_ignore_patterns.clone());
-            }
-            if let Some(ref folder) = self.selected_folder
+            self.backend
+                .update_ignore_patterns(self.settings.custom_ignore_patterns.clone());
+            if let Some(remote) = self.backend.remote() {
+                remote.rescan_all();
+            } else if let Some(ref folder) = self.selected_folder
                 && let Ok(idx) = scan_workspace(
                     folder,
                     &self.settings.custom_ignore_patterns,
@@ -1639,13 +1912,21 @@ impl NaoiApp {
         let html = export_html(&doc, mode);
         self.last_exported_html = Some(html.clone());
 
-        let base_dir = self
-            .current_article_rel_path
-            .as_ref()
-            .and_then(|rel| self.selected_folder.as_ref().map(|f| f.join(rel)))
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .or_else(|| self.selected_folder.clone())
-            .unwrap_or_else(|| self.app_dirs.naoi_data_dir());
+        let base_dir = if self.backend.is_remote() {
+            // The folder is on the remote host; offer a place on this machine.
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.app_dirs.naoi_data_dir())
+        } else {
+            self.current_article_rel_path
+                .as_ref()
+                .and_then(|rel| self.selected_folder.as_ref().map(|f| f.join(rel)))
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| self.selected_folder.clone())
+                .unwrap_or_else(|| self.app_dirs.naoi_data_dir())
+        };
         let suggested = self
             .current_article_rel_path
             .as_ref()
@@ -1725,14 +2006,25 @@ impl NaoiApp {
     pub fn poll_background_events(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
 
-        let watcher_events: Vec<WorkspaceEvent> = self
-            .watcher
-            .as_ref()
-            .map(|w| std::iter::from_fn(|| w.try_recv()).collect())
-            .unwrap_or_default();
+        let watcher_events: Vec<WorkspaceEvent> = self.backend.drain_local_events();
 
         for ev in watcher_events {
             self.handle_workspace_event(ev, cx);
+            changed = true;
+        }
+
+        let backend_events: Vec<BackendEvent> =
+            std::iter::from_fn(|| self.backend_rx.try_recv().ok()).collect();
+        for ev in backend_events {
+            self.handle_backend_event(ev, cx);
+            changed = true;
+        }
+
+        if let Some(remote) = self.backend.remote()
+            && !remote.is_connected()
+            && !self.remote_dropped
+        {
+            self.remote_dropped = true;
             changed = true;
         }
 
@@ -1747,18 +2039,25 @@ impl NaoiApp {
         let now = current_epoch_secs();
         if let Some(last_edit) = self.last_edit_epoch_secs
             && now.saturating_sub(last_edit) >= IDLE_SNAPSHOT_SECS
-            && let Some(ref mut vs) = self.version_store
-            && let Ok(created) = vs.flush_idle_snapshots_at(now)
-            && !created.is_empty()
         {
-            self.last_edit_epoch_secs = None;
-            self.refresh_timeline();
-            changed = true;
+            if let Some(remote) = self.backend.remote() {
+                self.last_edit_epoch_secs = None;
+                remote.flush_idle_snapshots();
+            } else if let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut())
+                && let Ok(created) = vs.flush_idle_snapshots_at(now)
+                && !created.is_empty()
+            {
+                self.last_edit_epoch_secs = None;
+                self.refresh_timeline();
+                changed = true;
+            }
         }
 
         if now.saturating_sub(self.last_prune_epoch_secs) >= 3600 {
             self.last_prune_epoch_secs = now;
-            if let Some(ref mut vs) = self.version_store
+            if let Some(remote) = self.backend.remote() {
+                remote.prune_snapshots();
+            } else if let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut())
                 && let Ok(pruned) = vs.prune_snapshots_at(now)
                 && pruned > 0
             {
@@ -1791,7 +2090,15 @@ impl NaoiApp {
     fn handle_workspace_event(&mut self, event: WorkspaceEvent, cx: &mut Context<Self>) {
         match event {
             WorkspaceEvent::FilesChanged { rel_paths } => {
-                if let Some(ref mut index) = self.workspace_index {
+                if let Some(remote) = self.backend.remote() {
+                    for rel in &rel_paths {
+                        if rel == ".naoiignore" {
+                            remote.rescan_all();
+                            break;
+                        }
+                        remote.rescan_article(rel);
+                    }
+                } else if let Some(ref mut index) = self.workspace_index {
                     for rel in &rel_paths {
                         if rel == ".naoiignore" {
                             if let Some(ref folder) = self.selected_folder
@@ -1828,11 +2135,13 @@ impl NaoiApp {
                         return;
                     };
                     let abs_path = folder.join(&norm);
-                    let meta = compute_article_meta(&abs_path, &new_disk_content);
-                    if let Some(ref watcher) = self.watcher {
-                        watcher.set_open_file(Some(&norm), Some(&new_disk_content));
-                    }
+                    let meta = self.article_meta(&norm, &abs_path, &new_disk_content, true);
+                    self.backend
+                        .set_open_file(Some(&norm), Some(&new_disk_content));
                     self.current_meta = Some(meta);
+                    if self.backend.is_remote() {
+                        self.remote_disk_content = Some(new_disk_content.clone());
+                    }
                     self.clean_disk_content = Some(new_disk_content.clone());
                     self.has_unsaved_edits = false;
                     self.saving = false;
@@ -1843,15 +2152,7 @@ impl NaoiApp {
                     self.char_count = self.editor.read(cx).char_count();
                     self.pending_fm_sync = true;
                     self.pending_extra_subs_refresh = true;
-                    if let Some(ref mut index) = self.workspace_index {
-                        let _ = index.refresh_article(
-                            &norm,
-                            &self.settings.custom_ignore_patterns,
-                            &self.app_dirs,
-                        );
-                        self.all_tags = collect_tags(&index.articles);
-                        self.all_categories = collect_categories(&index.articles);
-                    }
+                    self.refresh_index_article(&norm);
                     self.update_title_segments_from_state(cx);
                 } else {
                     self.autosave_task = None;
@@ -2590,13 +2891,13 @@ impl NaoiApp {
                         (self.selected_folder.as_ref(), article_rel.as_ref())
                     {
                         let abs = folder.join(rel);
-                        if let Ok(text) = fs::read_to_string(&abs)
+                        if let Some(remote) = self.backend.remote() {
+                            remote.replace_in_article(rel, &token, &url);
+                        } else if let Ok(text) = fs::read_to_string(&abs)
                             && text.contains(&token)
                         {
                             let updated = text.replace(&token, &url);
-                            if let Some(ref watcher) = self.watcher {
-                                watcher.record_self_save(rel, &updated);
-                            }
+                            self.backend.record_self_save(rel, &updated);
                             let _ = atomic_write_str(&abs, &updated);
                         }
                     }
@@ -2677,6 +2978,18 @@ impl NaoiApp {
         };
 
         if self.settings.image_mode == ImageMode::Local {
+            if let Some(remote) = self.backend.remote() {
+                if let Some(rel) = self.current_article_rel_path.clone() {
+                    remote.save_local_image(
+                        &rel,
+                        &self.settings.local_image_dir_template,
+                        bytes,
+                        &ext,
+                        insert_byte_offset,
+                    );
+                }
+                return;
+            }
             if let Ok(saved) = save_local_image(
                 &article_abs_path,
                 &self.settings.local_image_dir_template,
@@ -2890,7 +3203,7 @@ impl NaoiApp {
             self.current_article_rel_path.as_ref(),
         ) {
             let abs = folder.join(rel);
-            let meta = compute_article_meta(&abs, &updated_doc);
+            let meta = self.article_meta(rel, &abs, &updated_doc, true);
             self.current_meta = Some(meta.clone());
             if let Some(ref mut index) = self.workspace_index
                 && let Some(entry) = index.articles.iter_mut().find(|a| a.rel_path == *rel)
@@ -2913,17 +3226,14 @@ impl NaoiApp {
         }
         if let Some(prev_rel) = self.current_article_rel_path.clone() {
             let content = self.editor.read(cx).text();
-            if let Some(ref mut vs) = self.version_store {
-                let _ = vs.flush_snapshot_now(&prev_rel, &content, SnapshotTrigger::ArticleSwitch);
-            }
+            self.backend
+                .flush_snapshot_now(&prev_rel, &content, SnapshotTrigger::ArticleSwitch);
         }
     }
 
     fn flush_before_folder_switch(&mut self, cx: &mut Context<Self>) {
         self.flush_before_article_switch(cx);
-        if let Some(ref mut vs) = self.version_store {
-            let _ = vs.flush_all_pending();
-        }
+        self.backend.flush_all_pending();
     }
 
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
@@ -2967,7 +3277,11 @@ impl NaoiApp {
             self.timeline_sections.clear();
             return;
         };
-        let Some(ref mut vs) = self.version_store else {
+        if let Some(remote) = self.backend.remote() {
+            remote.load_timeline(rel);
+            return;
+        }
+        let Some(vs) = self.backend.local_mut().and_then(|l| l.versions.as_mut()) else {
             self.timeline_sections.clear();
             return;
         };
@@ -2983,7 +3297,11 @@ impl NaoiApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "NAoi".to_string());
-        let mut segs = vec![SharedString::from(folder_name)];
+        let mut segs = Vec::new();
+        if let Some(remote) = self.backend.remote() {
+            segs.push(SharedString::from(remote.host().to_string()));
+        }
+        segs.push(SharedString::from(folder_name));
         if self.article_selected
             && let Some(ref rel) = self.current_article_rel_path
         {
@@ -2998,15 +3316,30 @@ impl NaoiApp {
     fn persist_state(&mut self, cx: &App) {
         let cursor = self.editor.read(cx).caret_byte();
         let scroll_y: f32 = self.editor.read(cx).scroll_offset_y().into();
-        self.state = AppState {
-            last_folder: self.selected_folder.clone(),
-            last_article_rel_path: self.current_article_rel_path.clone(),
-            cursor_byte_offset: cursor,
-            scroll_y_offset: scroll_y,
-            left_sidebar_open: self.left_sidebar.open,
-            right_sidebar_open: self.right_sidebar.open,
-        };
+        self.set_last_location();
+        self.state.last_article_rel_path = self.current_article_rel_path.clone();
+        self.state.cursor_byte_offset = cursor;
+        self.state.scroll_y_offset = scroll_y;
+        self.state.left_sidebar_open = self.left_sidebar.open;
+        self.state.right_sidebar_open = self.right_sidebar.open;
         let _ = self.state.save(&self.app_dirs);
+    }
+
+    /// Records the open folder in the state: a local path, or a remote target and folder.
+    fn set_last_location(&mut self) {
+        match self.backend.remote() {
+            Some(r) => {
+                self.state.last_folder = None;
+                self.state.last_remote = Some(RemoteFolder {
+                    target: r.target().to_string(),
+                    folder: r.folder_text().to_string(),
+                });
+            }
+            None => {
+                self.state.last_folder = self.selected_folder.clone();
+                self.state.last_remote = None;
+            }
+        }
     }
 
     fn rebuild_extra_subscriptions(
@@ -3353,6 +3686,596 @@ impl NaoiApp {
         }
     }
 
+    fn current_menu_state(&self, cx: &App) -> MenuState {
+        let (versions_panel_open, s3_panel_open) =
+            MenuState::right_panel(self.right_sidebar.open, self.right_sidebar_tab);
+        MenuState {
+            focus_mode: self.focus_mode,
+            left_sidebar_open: self.left_sidebar.open,
+            versions_panel_open,
+            s3_panel_open,
+            right_sidebar_open: self.right_sidebar.open,
+            source_mode: self.editor.read(cx).is_source_mode(),
+            paragraph_focus: self.settings.focus_paragraph_mode,
+            typewriter_mode: self.settings.typewriter_mode,
+            outline_visible: self.outline_pinned,
+            remote_connected: self.remote_connected,
+            recent: self.state.recent.clone(),
+        }
+    }
+
+    /// Rebuilds the application menu if anything it shows has changed.
+    fn refresh_menus(&mut self, cx: &mut Context<Self>) {
+        let next = self.current_menu_state(cx);
+        if self.menu_state.as_ref() == Some(&next) {
+            return;
+        }
+        apply_menus(&next, cx);
+        self.menu_state = Some(next);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+    }
+
+    pub fn open_recent(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(location) = self.state.recent.get(index).cloned() else {
+            return;
+        };
+        match location {
+            RecentLocation::Local { path } => self.open_folder(path, Some(window), cx),
+            RecentLocation::Remote { target, folder } => {
+                self.begin_remote_connect(target, folder, None, None, cx);
+            }
+        }
+    }
+
+    /// Opens the connect dialog.
+    pub fn open_connect_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay.close();
+        self.settings_modal.close();
+        self.connect_dialog.open_with("", "", window, cx);
+        cx.notify();
+    }
+
+    pub fn is_connect_dialog_open(&self) -> bool {
+        self.connect_dialog.open
+    }
+
+    pub fn connect_dialog_error(&self) -> Option<&str> {
+        self.connect_dialog.error.as_deref()
+    }
+
+    pub fn connect_dialog_needs_password(&self) -> bool {
+        self.connect_dialog.password_needed
+    }
+
+    pub fn is_remote_connecting(&self) -> bool {
+        self.connecting.is_some()
+    }
+
+    pub fn is_remote_connected(&self) -> bool {
+        self.backend.remote().is_some_and(RemoteBackend::is_connected)
+    }
+
+    /// Date of the open article as shown in the front matter card.
+    pub fn current_meta_date(&self) -> Option<String> {
+        self.current_meta.as_ref().and_then(|m| m.date.clone())
+    }
+
+    pub fn is_remote_dropped(&self) -> bool {
+        self.remote_dropped
+    }
+
+    /// Replaces how ssh connections are made. Tests use this to avoid the network.
+    pub fn set_remote_connector(&mut self, connector: Connector) {
+        self.connector = connector;
+    }
+
+    fn close_connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_dialog.close();
+        self.connecting = None;
+        self.connect_attempt += 1;
+        self.restore_main_focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_connect_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_connect(cx);
+    }
+
+    /// Reads the dialog fields and starts connecting.
+    pub fn submit_connect(&mut self, cx: &mut Context<Self>) {
+        if self.connecting.is_some() {
+            return;
+        }
+        let host = self.connect_dialog.host(cx);
+        let folder = self.connect_dialog.folder(cx);
+        let password = self.connect_dialog.password(cx);
+        self.begin_remote_connect(host, folder, password, None, cx);
+    }
+
+    fn on_connect_input_event(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) && self.connect_dialog.open {
+            self.submit_connect(cx);
+        }
+    }
+
+    fn pick_recent_connect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_recent(index, window, cx);
+    }
+
+    /// Starts connecting in the background. The answer arrives as `BackendEvent::Connected`.
+    /// `restore` is the article, caret and scroll position to return to once the folder is open.
+    pub fn begin_remote_connect(
+        &mut self,
+        target_text: String,
+        folder: String,
+        password: Option<String>,
+        restore: Option<(Option<String>, usize, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match RemoteTarget::parse(&target_text) {
+            Ok(t) => t,
+            Err(err) => {
+                self.connect_dialog.open = true;
+                self.connect_dialog.error = Some(failure_text(&format!("{err:#}")));
+                self.connect_dialog_fill = Some((target_text, folder));
+                cx.notify();
+                return;
+            }
+        };
+        let folder = if folder.trim().is_empty() {
+            "~".to_string()
+        } else {
+            folder
+        };
+        let host_settings = self
+            .settings
+            .remote_host(&target_text)
+            .or_else(|| {
+                let shown = target.display();
+                self.settings
+                    .remote_hosts
+                    .iter()
+                    .find(|h| RemoteTarget::parse(&h.target).is_ok_and(|t| t.display() == shown))
+            })
+            .cloned();
+        let mut opts = ConnectOptions::new(target);
+        if let Some(h) = host_settings {
+            opts.server_path = h.server_path.clone();
+            opts.port_forwards = h
+                .port_forwards
+                .iter()
+                .map(|f| PortForward {
+                    remote_port: f.remote_port,
+                    local_port: f.local_port,
+                    remote_host: f.remote_host.clone(),
+                })
+                .collect();
+        }
+        opts.password = password;
+
+        self.connect_attempt += 1;
+        let attempt = self.connect_attempt;
+        self.connect_dialog.error = None;
+        self.connecting = Some(PendingConnect {
+            target: target_text,
+            folder: folder.clone(),
+            restore,
+        });
+        let connector = Arc::clone(&self.connector);
+        spawn_connect(
+            attempt,
+            self.backend_tx.clone(),
+            folder,
+            self.settings.custom_ignore_patterns.clone(),
+            true,
+            move || connector(opts),
+        );
+        cx.notify();
+    }
+
+    fn handle_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+        match event {
+            BackendEvent::Connected { attempt, result } => {
+                self.finish_remote_connect(attempt, result, cx);
+            }
+            BackendEvent::Remote { generation, msg } => {
+                if generation == self.backend_generation && self.backend.is_remote() {
+                    self.handle_remote_msg(msg, cx);
+                }
+            }
+        }
+    }
+
+    fn finish_remote_connect(
+        &mut self,
+        attempt: u64,
+        result: anyhow::Result<ConnectedRemote>,
+        cx: &mut Context<Self>,
+    ) {
+        if attempt != self.connect_attempt || self.connecting.is_none() {
+            if let Ok(connected) = result {
+                std::thread::spawn(move || connected.transport.disconnect());
+            }
+            return;
+        }
+        let Some(pending) = self.connecting.take() else {
+            return;
+        };
+        let connected = match result {
+            Ok(c) => c,
+            Err(err) => {
+                if is_auth_failure(&err) {
+                    self.connect_dialog.password_needed = true;
+                    self.pending_password_focus = true;
+                }
+                self.connect_dialog.error = Some(failure_text(&format!("{err:#}")));
+                self.connect_dialog.open = true;
+                self.connect_dialog_fill = Some((pending.target, pending.folder));
+                cx.notify();
+                return;
+            }
+        };
+
+        let resume = self
+            .backend
+            .remote()
+            .is_some_and(|r| r.target() == pending.target && r.folder_text() == pending.folder)
+            && self.current_article_rel_path.is_some()
+            && self.selected_folder.as_deref() == Some(Path::new(&connected.root));
+        if !resume {
+            self.flush_before_folder_switch(cx);
+        }
+        self.backend_generation += 1;
+        let host = RemoteTarget::parse(&pending.target)
+            .map(|t| t.host)
+            .unwrap_or_else(|_| pending.target.clone());
+        let remote = RemoteBackend::new(
+            Arc::clone(&connected.transport),
+            &connected,
+            &pending.target,
+            &pending.folder,
+            &host,
+            self.backend_generation,
+            self.backend_tx.clone(),
+        );
+        self.connect_dialog.close();
+        if resume {
+            // Same folder again: keep the editor and its unsaved text, then compare with
+            // what is on the remote disk now.
+            self.all_tags = collect_tags(&connected.index.articles);
+            self.all_categories = collect_categories(&connected.index.articles);
+            self.workspace_index = Some(connected.index);
+            self.backend = Backend::Remote(remote);
+            self.remote_connected = true;
+            self.remote_dropped = false;
+            self.dropped_dismissed = false;
+            self.image_loader_active = false;
+            self.apply_image_loader(cx);
+            if let (Some(rel), Some(r)) =
+                (self.current_article_rel_path.clone(), self.backend.remote())
+            {
+                r.read_text(&rel);
+            }
+            cx.notify();
+            return;
+        }
+        let (article, cursor, scroll) = match pending.restore {
+            Some((article, cursor, scroll)) => (article, cursor, scroll),
+            None => (None, 0, 0.0),
+        };
+        self.setup_opened_folder(
+            PathBuf::from(&connected.root),
+            Some(connected.index),
+            article,
+            cursor,
+            scroll,
+            Some(remote),
+            None,
+            cx,
+        );
+    }
+
+    /// Closes the remote connection and returns to the empty state.
+    pub fn disconnect_remote(&mut self, cx: &mut Context<Self>) {
+        self.connecting = None;
+        self.connect_attempt += 1;
+        if !self.backend.is_remote() {
+            cx.notify();
+            return;
+        }
+        if self.has_unsaved_edits && !self.is_remote_connected() {
+            // Nothing can be saved now; keep the buffer instead of dropping it.
+            self.dropped_dismissed = true;
+            cx.notify();
+            return;
+        }
+        if self.has_unsaved_edits {
+            self.flush_current_article_save(cx);
+        }
+        self.flush_before_folder_switch(cx);
+        if let Some(remote) = self.backend.remote() {
+            remote.disconnect();
+        }
+        self.backend = Backend::default();
+        self.backend_generation += 1;
+        self.remote_connected = false;
+        self.remote_dropped = false;
+        self.dropped_dismissed = false;
+        self.remote_disk_content = None;
+        self.pending_open_rel = None;
+        self.pending_caret = None;
+        self.selected_folder = None;
+        self.workspace_index = None;
+        self.all_tags.clear();
+        self.all_categories.clear();
+        self.current_article_rel_path = None;
+        self.current_meta = None;
+        self.clean_disk_content = None;
+        self.has_unsaved_edits = false;
+        self.saving = false;
+        self.external_conflict = None;
+        self.previewing_version_id = None;
+        self.timeline_sections.clear();
+        self.article_selected = false;
+        self.apply_image_loader(cx);
+        self.editor.update(cx, |ed, cx| {
+            ed.set_version_diff(None, cx);
+            ed.set_article_dir(None, cx);
+            ed.set_document("", cx);
+        });
+        self.char_count = 0;
+        self.title_segments = vec![SharedString::new_static("NAoi")];
+        self.persist_state(cx);
+        cx.notify();
+    }
+
+    /// Hides the dropped connection bar. The open article and its buffer stay as they are.
+    pub fn dismiss_dropped_bar(&mut self, cx: &mut Context<Self>) {
+        self.dropped_dismissed = true;
+        cx.notify();
+    }
+
+    /// Reconnects to the host and folder of the dropped connection.
+    pub fn reconnect_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.backend.remote() else {
+            return;
+        };
+        let target = remote.target().to_string();
+        let folder = remote.folder_text().to_string();
+        let restore = Some((
+            self.current_article_rel_path.clone(),
+            self.editor.read(cx).caret_byte(),
+            self.editor.read(cx).scroll_offset_y().into(),
+        ));
+        self.begin_remote_connect(target, folder, None, restore, cx);
+    }
+
+    fn apply_image_loader(&mut self, cx: &mut Context<Self>) {
+        let loader = self.backend.remote().map(RemoteBackend::image_loader);
+        if loader.is_none() && !self.image_loader_active {
+            return;
+        }
+        self.image_loader_active = loader.is_some();
+        self.editor
+            .update(cx, |ed, cx| ed.set_image_loader(loader, cx));
+    }
+
+    fn handle_remote_msg(&mut self, msg: RemoteMsg, cx: &mut Context<Self>) {
+        match msg {
+            RemoteMsg::Workspace(ev) => self.handle_workspace_event(ev, cx),
+            RemoteMsg::ArticleLoaded { rel, result } => {
+                if self.pending_open_rel.as_deref() != Some(rel.as_str()) {
+                    return;
+                }
+                self.pending_open_rel = None;
+                let Some(folder) = self.selected_folder.clone() else {
+                    return;
+                };
+                match result {
+                    Ok(loaded) => {
+                        let abs_path = folder.join(&rel);
+                        let meta = self.article_meta(&rel, &abs_path, &loaded.text, false);
+                        self.remote_disk_content = Some(loaded.text.clone());
+                        self.apply_opened_article(
+                            rel.clone(),
+                            abs_path,
+                            loaded.text,
+                            meta,
+                            loaded.diff_base,
+                            None,
+                            cx,
+                        );
+                        if let Some((want, cursor, scroll)) = self.pending_caret.take()
+                            && want == rel
+                        {
+                            self.editor.update(cx, |ed, cx| {
+                                ed.set_caret_byte(cursor, cx);
+                                ed.set_scroll_offset_y(px(scroll), cx);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.pending_caret = None;
+                        self.status_notice = Some(err);
+                    }
+                }
+            }
+            RemoteMsg::Saved { rel, content, entry } => {
+                if self.current_article_rel_path.as_deref() == Some(rel.as_str()) {
+                    self.remote_disk_content = Some(content);
+                }
+                if let Some(entry) = entry {
+                    self.apply_rescanned_article(&rel, entry);
+                }
+            }
+            RemoteMsg::DiskText { rel, result } => {
+                if self.current_article_rel_path.as_deref() != Some(rel.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(text) if self.remote_disk_content.as_deref() == Some(text.as_str()) => {
+                        self.backend.set_open_file(Some(&rel), Some(&text));
+                        if self.has_unsaved_edits {
+                            self.flush_current_article_save(cx);
+                        }
+                    }
+                    Ok(text) => {
+                        // Changed on the remote side too: reload, or show the conflict bar
+                        // when there are unsaved edits.
+                        self.handle_workspace_event(
+                            WorkspaceEvent::OpenFileModifiedExternally {
+                                rel_path: rel,
+                                new_disk_content: text,
+                            },
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        if self.has_unsaved_edits {
+                            self.flush_current_article_save(cx);
+                        }
+                    }
+                }
+            }
+            RemoteMsg::SaveFailed { rel, error } => {
+                if self.current_article_rel_path.as_deref() == Some(rel.as_str()) {
+                    self.has_unsaved_edits = true;
+                    self.clean_disk_content = None;
+                }
+                self.status_notice = Some(format!("保存失败：{error}"));
+            }
+            RemoteMsg::ArticleRescanned { rel, entry } => self.apply_rescanned_article(&rel, entry),
+            RemoteMsg::IndexReplaced(index) => {
+                self.all_tags = collect_tags(&index.articles);
+                self.all_categories = collect_categories(&index.articles);
+                self.workspace_index = Some(index);
+            }
+            RemoteMsg::Timeline { rel, sections } => {
+                if self.current_article_rel_path.as_deref() == Some(rel.as_str()) {
+                    self.timeline_sections = sections;
+                }
+            }
+            RemoteMsg::Tagged { content, result } => match result {
+                Ok(()) => {
+                    self.editor.update(cx, |ed, cx| {
+                        ed.set_diff_base(Some(content), cx);
+                    });
+                    self.tag_prompt_open = false;
+                    self.prompt_error = None;
+                    self.refresh_timeline();
+                    self.pending_focus = Some(PendingFocusTarget::Editor);
+                }
+                Err(err) => self.prompt_error = Some(err),
+            },
+            RemoteMsg::Committed { result } => match result {
+                Ok(()) => {
+                    self.git_prompt_open = false;
+                    self.prompt_error = None;
+                    self.refresh_timeline();
+                    self.pending_focus = Some(PendingFocusTarget::Editor);
+                }
+                Err(err) => self.prompt_error = Some(err),
+            },
+            RemoteMsg::VersionContent {
+                version_id,
+                rel,
+                result,
+            } => {
+                if self.current_article_rel_path.as_deref() == Some(rel.as_str())
+                    && let Ok(old_md) = result
+                {
+                    let current_md = self.editor.read(cx).text();
+                    self.previewing_version_id = Some(version_id);
+                    self.editor.update(cx, |ed, cx| {
+                        ed.set_version_diff(Some((old_md, current_md)), cx);
+                    });
+                }
+            }
+            RemoteMsg::Restored { rel, result } => match result {
+                Ok((text, entry)) => {
+                    self.apply_rescanned_article(&rel, entry);
+                    self.remote_disk_content = Some(text.clone());
+                    if self.current_article_rel_path.as_deref() == Some(rel.as_str())
+                        && let Some(folder) = self.selected_folder.clone()
+                    {
+                        let abs_path = folder.join(&rel);
+                        let meta = self.article_meta(&rel, &abs_path, &text, true);
+                        self.apply_restored(rel, text, meta, None, cx);
+                    }
+                }
+                Err(err) => self.status_notice = Some(err),
+            },
+            RemoteMsg::Created { result } => match result {
+                Ok((rel, entry)) => {
+                    self.apply_rescanned_article(&rel, entry);
+                    self.open_article(&rel, None, cx);
+                    self.pending_focus = Some(PendingFocusTarget::TitleInput);
+                }
+                Err(err) => self.status_notice = Some(err),
+            },
+            RemoteMsg::SnapshotsChanged => self.refresh_timeline(),
+            RemoteMsg::ImageSaved {
+                article_rel,
+                offset,
+                result,
+            } => {
+                if self.current_article_rel_path.as_deref() != Some(article_rel.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(saved) => {
+                        let snippet = format!("![图片]({})", saved.markdown_link);
+                        let article_dir = self
+                            .selected_folder
+                            .as_ref()
+                            .map(|f| f.join(&article_rel))
+                            .and_then(|p| p.parent().map(Path::to_path_buf));
+                        self.editor.update(cx, |ed, cx| {
+                            if ed.article_dir().is_none() {
+                                ed.set_article_dir(article_dir, cx);
+                            }
+                            let text = ed.text();
+                            let at = if offset <= text.len() && text.is_char_boundary(offset) {
+                                offset
+                            } else {
+                                ed.caret_byte()
+                            };
+                            ed.insert_markdown_at(at, &snippet, cx);
+                        });
+                    }
+                    Err(err) => self.status_notice = Some(err),
+                }
+            }
+            RemoteMsg::ImageFetched => {
+                self.editor.update(cx, |ed, cx| ed.invalidate_image_cache(cx));
+            }
+        }
+    }
+
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!("版本 {}\nMIT 许可", env!("CARGO_PKG_VERSION"));
+        let rx = window.prompt(PromptLevel::Info, "NAoi", Some(&detail), &["好"], cx);
+        cx.spawn(async move |_, _| {
+            let _ = rx.await;
+        })
+        .detach();
+    }
+
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_all_on_exit(cx);
+        window.remove_window();
+    }
+
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.flush_all_on_exit(cx);
+        cx.quit();
+    }
+
     fn execute_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             CommandId::SearchArticles => {
@@ -3428,6 +4351,14 @@ impl NaoiApp {
             CommandId::CommitToGit => {
                 self.close_overlay(window, cx);
                 self.open_git_commit_prompt(window, cx);
+            }
+            CommandId::ConnectRemote => {
+                self.close_overlay(window, cx);
+                self.open_connect_remote(window, cx);
+            }
+            CommandId::DisconnectRemote => {
+                self.close_overlay(window, cx);
+                self.disconnect_remote(cx);
             }
         }
     }
@@ -3576,7 +4507,13 @@ impl NaoiApp {
         }
 
         let path_text = self.titlebar_path_text();
-        let save_text = if self.saving { "保存中" } else { "已保存" };
+        let save_text = if self.connecting.is_some() {
+            STATUS_CONNECTING
+        } else if self.saving {
+            "保存中"
+        } else {
+            "已保存"
+        };
 
         div()
             .id("titlebar")
@@ -3612,6 +4549,17 @@ impl NaoiApp {
                             div().w(px(12.0)).h_full().flex_shrink_0()
                         }
                     })
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.child(
+                            div()
+                                .id("titlebar-menu-bar")
+                                .h_full()
+                                .flex_shrink_0()
+                                .w(px(TITLEBAR_MENU_WIDTH_PX))
+                                .mr(px(8.0))
+                                .child(self.menu_bar.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .id("titlebar-path")
@@ -3629,6 +4577,84 @@ impl NaoiApp {
                     .pr(px(12.0))
                     .text_color(palette.text_muted)
                     .child(save_text),
+            )
+            .into_any_element()
+    }
+
+    /// Bar below the title bar shown when the ssh connection is gone. Same look as the
+    /// external conflict bar.
+    fn render_dropped_bar(
+        &self,
+        palette: &ResolvedPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        div()
+            .id("remote-dropped-bar")
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(7.0))
+            .bg(palette.bg_overlay)
+            .border_b_1()
+            .border_color(palette.alert_warning)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .id("remote-dropped-label")
+                    .test_support()
+                    .aria_label(DROPPED_LABEL)
+                    .text_color(palette.text)
+                    .child(DROPPED_LABEL),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("remote-reconnect-btn")
+                            .role(Role::Button)
+                            .test_support()
+                            .aria_label(DROPPED_RECONNECT)
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(palette.accent)
+                            .text_color(palette.bg_editor)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reconnect_remote(cx);
+                            }))
+                            .child(DROPPED_RECONNECT),
+                    )
+                    .child(
+                        div()
+                            .id("remote-dropped-close-btn")
+                            .role(Role::Button)
+                            .test_support()
+                            .aria_label(DROPPED_CLOSE)
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.bg_surface)
+                            .text_color(palette.text)
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_dropped_bar(cx);
+                            }))
+                            .child(DROPPED_CLOSE),
+                    ),
             )
             .into_any_element()
     }
@@ -3696,6 +4722,27 @@ impl NaoiApp {
                                     this.trigger_open_folder(cx);
                                 }))
                                 .child("打开文件夹"),
+                        )
+                        .child(
+                            div()
+                                .id("connect-remote-button")
+                                .role(Role::Button)
+                                .test_support()
+                                .aria_label("连接远程主机")
+                                .cursor_pointer()
+                                .self_start()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.bg_editor)
+                                .hover(|s| s.bg(palette.bg_hover))
+                                .text_color(palette.text)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_connect_remote(window, cx);
+                                }))
+                                .child("连接远程主机"),
                         ),
                 )
                 .into_any_element();
@@ -3745,7 +4792,7 @@ impl NaoiApp {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let has_active_article = self.current_article_rel_path.is_some();
-        let storage_mode = self.version_store.as_ref().map(|vs| vs.storage_mode());
+        let storage_mode = self.backend.storage_mode();
         let diff_active = self.editor.read(cx).is_version_diff_active();
         let s3_configured = to_s3_settings(&self.settings.s3).is_configured();
         let article_images = self.collect_article_remote_images(cx);
@@ -4280,6 +5327,7 @@ impl Focusable for NaoiApp {
 
 impl Render for NaoiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_menus(cx);
         if self.pending_fm_sync {
             self.pending_fm_sync = false;
             if let Some(meta) = self.current_meta.clone() {
@@ -4298,6 +5346,20 @@ impl Render for NaoiApp {
                     window.focus(&self.fm_card.title_input.focus_handle(cx), cx)
                 }
             }
+        }
+
+        if let Some((host, folder)) = self.connect_dialog_fill.take() {
+            let error = self.connect_dialog.error.take();
+            let needs_password = self.connect_dialog.password_needed;
+            self.connect_dialog.open_with(&host, &folder, window, cx);
+            self.connect_dialog.error = error;
+            self.connect_dialog.password_needed = needs_password;
+        }
+        if self.pending_password_focus && self.connect_dialog.password_needed {
+            self.pending_password_focus = false;
+            self.connect_dialog
+                .password_input
+                .update(cx, |s, cx| s.focus(window, cx));
         }
 
         if self.find_bar_open && !self.editor.read(cx).find_state().open {
@@ -4331,6 +5393,21 @@ impl Render for NaoiApp {
             },
             cx,
         );
+
+        let connect_el = self.connect_dialog.render(
+            &palette,
+            &self.state.recent,
+            Self::close_connect_dialog,
+            Self::submit_connect_dialog,
+            Self::pick_recent_connect,
+            cx,
+        );
+
+        let dropped_el = if self.remote_dropped && !self.dropped_dismissed && !self.focus_mode {
+            Some(self.render_dropped_bar(&palette, cx))
+        } else {
+            None
+        };
 
         let settings_el = self.settings_modal.render(
             &palette,
@@ -4383,6 +5460,66 @@ impl Render for NaoiApp {
             .on_action(cx.listener(|this, _: &actions::ToggleFocusMode, _, cx| {
                 this.toggle_focus_mode(cx);
             }))
+            .on_action(cx.listener(|this, _: &actions::About, window, cx| {
+                this.show_about(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenFolder, _, cx| {
+                this.trigger_open_folder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ConnectRemote, window, cx| {
+                this.open_connect_remote(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::DisconnectRemote, _, cx| {
+                this.disconnect_remote(cx);
+            }))
+            .on_action(cx.listener(|this, action: &actions::OpenRecent, window, cx| {
+                this.open_recent(action.index, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CloseWindow, window, cx| {
+                this.close_window(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Quit, _, cx| {
+                this.quit_app(cx);
+            }))
+            .on_action(cx.listener(|_, _: &actions::HideApp, _, cx| cx.hide()))
+            .on_action(cx.listener(|_, _: &actions::HideOtherApps, _, cx| cx.hide_other_apps()))
+            .on_action(cx.listener(|_, _: &actions::ShowAllApps, _, cx| cx.unhide_other_apps()))
+            .on_action(cx.listener(|_, _: &actions::MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &actions::ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleVersionPanel, _, cx| {
+                this.toggle_versions_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleS3Panel, window, cx| {
+                this.execute_command(CommandId::ToggleS3Panel, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleParagraphFocus, window, cx| {
+                this.execute_command(CommandId::ToggleParagraphFocus, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleTypewriterMode, window, cx| {
+                this.execute_command(CommandId::ToggleTypewriterMode, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleOutline, window, cx| {
+                this.execute_command(CommandId::ToggleOutline, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ExportHtml, window, cx| {
+                this.execute_command(CommandId::ExportHtml, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CopyRichText, window, cx| {
+                this.execute_command(CommandId::CopyRichText, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CommitToGit, window, cx| {
+                this.execute_command(CommandId::CommitToGit, window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &actions::OpenProjectHome, _, cx| {
+                cx.open_url(PROJECT_HOME_URL);
+            }))
+            .on_action(cx.listener(|_, _: &actions::ReportIssue, _, cx| {
+                cx.open_url(ISSUES_URL);
+            }))
             .on_action(cx.listener(|this, _: &actions::ToggleLeftSidebar, _, cx| {
                 this.toggle_left_sidebar(cx);
             }))
@@ -4422,6 +5559,9 @@ impl Render for NaoiApp {
             .on_action(cx.listener(|this, _: &actions::CloseSettings, window, cx| {
                 this.close_settings(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &actions::CloseConnectDialog, window, cx| {
+                this.close_connect_dialog(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &actions::CancelInlinePrompt, window, cx| {
                 this.tag_prompt_open = false;
                 this.git_prompt_open = false;
@@ -4430,7 +5570,9 @@ impl Render for NaoiApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::HandleEscape, window, cx| {
-                if this.settings_modal.open {
+                if this.connect_dialog.open {
+                    this.close_connect_dialog(window, cx);
+                } else if this.settings_modal.open {
                     this.close_settings(window, cx);
                 } else if this.overlay.is_open() {
                     this.close_overlay(window, cx);
@@ -4490,6 +5632,7 @@ impl Render for NaoiApp {
                 this.close_overlay(window, cx);
             }))
             .child(self.render_titlebar(&palette))
+            .when_some(dropped_el, |root, bar| root.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -4580,6 +5723,7 @@ impl Render for NaoiApp {
             )
             .when_some(focus_idle_el, |root, idle| root.child(idle))
             .when_some(overlay_el, |root, overlay| root.child(overlay))
+            .when_some(connect_el, |root, dialog| root.child(dialog))
             .when_some(settings_el, |root, modal| root.child(modal))
             .into_any_element()
     }
@@ -4608,13 +5752,72 @@ fn to_s3_settings(cfg: &S3Config) -> S3CrateSettings {
     }
 }
 
+/// Creates ssh connections for the app. Replaced in tests.
+pub type Connector =
+    Arc<dyn Fn(ConnectOptions) -> anyhow::Result<Arc<dyn RemoteTransport>> + Send + Sync>;
+
+fn default_connector() -> Connector {
+    Arc::new(|opts| {
+        let client = RemoteClient::connect(opts)?;
+        Ok(Arc::new(client) as Arc<dyn RemoteTransport>)
+    })
+}
+
+/// A connection attempt that has not answered yet.
+struct PendingConnect {
+    target: String,
+    folder: String,
+    restore: Option<(Option<String>, usize, f32)>,
+}
+
+/// Front matter and file name for a new article, from the text and names of recent ones.
+pub(crate) fn build_new_article_draft(
+    recent_loaded: &[(String, Option<String>)],
+    title: &str,
+) -> naoi_md::NewArticleDraft {
+    let recent_refs: Vec<(&str, Option<&str>)> = recent_loaded
+        .iter()
+        .map(|(txt, fname)| (txt.as_str(), fname.as_deref()))
+        .collect();
+
+    let now = ZonedDateTime::now();
+    let now_str = if recent_refs.is_empty() {
+        format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day())
+    } else {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            now.year(),
+            now.month(),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        )
+    };
+
+    let clean_title = if title.trim().is_empty() {
+        "新文章"
+    } else {
+        title.trim()
+    };
+    scaffold_new_article_with_filenames(&recent_refs, clean_title, &now_str)
+}
+
 fn compute_article_meta(abs_path: &Path, content: &str) -> ArticleMeta {
-    let file_name = abs_path.file_name().and_then(|s| s.to_str());
-    let modified_str = fs::metadata(abs_path)
+    let modified = fs::metadata(abs_path)
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(system_time_to_epoch_secs)
-        .map(format_epoch_datetime);
+        .map(system_time_to_epoch_secs);
+    compute_article_meta_at(abs_path, content, modified)
+}
+
+fn compute_article_meta_at(
+    abs_path: &Path,
+    content: &str,
+    modified_epoch_secs: Option<i64>,
+) -> ArticleMeta {
+    let file_name = abs_path.file_name().and_then(|s| s.to_str());
+    let modified_str = modified_epoch_secs.map(format_epoch_datetime);
     let mut meta = extract_meta(
         content,
         &ExtractContext {
@@ -4638,14 +5841,19 @@ fn compute_article_meta(abs_path: &Path, content: &str) -> ArticleMeta {
 }
 
 fn unique_filename_in_folder(folder: &Path, candidate: &str) -> String {
-    if !folder.join(candidate).exists() {
+    unique_name_by(candidate, |name| folder.join(name).exists())
+}
+
+/// `candidate`, or `candidate` with `-2`, `-3`, ... before the extension until `exists` is false.
+pub(crate) fn unique_name_by(candidate: &str, exists: impl Fn(&str) -> bool) -> String {
+    if !exists(candidate) {
         return candidate.to_string();
     }
     let stem = candidate.strip_suffix(".md").unwrap_or(candidate);
     let mut n = 2usize;
     loop {
         let next = format!("{stem}-{n}.md");
-        if !folder.join(&next).exists() {
+        if !exists(&next) {
             return next;
         }
         n += 1;
