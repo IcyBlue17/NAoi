@@ -127,14 +127,16 @@ impl S3Settings {
         let clean_key = validate_object_key(object_key)?;
         let prefix = self.public_url_prefix.trim();
         if !prefix.is_empty() {
-            let mut base = Url::parse(prefix)
-                .with_context(|| format!("invalid public_url_prefix: {prefix}"))?;
+            let mut base = parse_public_prefix(prefix)?;
             match base.scheme() {
                 "http" | "https" => {}
                 scheme => bail!("unsupported public_url_prefix scheme: {scheme}"),
             }
             base.set_query(None);
             base.set_fragment(None);
+            if base.host_str().is_none_or(str::is_empty) {
+                bail!("public_url_prefix has no host: {prefix}");
+            }
             if !base.path().ends_with('/') {
                 let path = format!("{}/", base.path());
                 base.set_path(&path);
@@ -162,6 +164,21 @@ impl S3Settings {
             ..Default::default()
         }
     }
+}
+
+/// Parses a CDN prefix. A missing scheme defaults to https, and a leading
+/// `//` is treated as scheme-relative.
+fn parse_public_prefix(prefix: &str) -> Result<Url> {
+    let with_scheme = if let Some(rest) = prefix.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if prefix.starts_with('/') {
+        bail!("public_url_prefix has no host: {prefix}");
+    } else if prefix.contains("://") {
+        prefix.to_string()
+    } else {
+        format!("https://{prefix}")
+    };
+    Url::parse(&with_scheme).with_context(|| format!("invalid public_url_prefix: {prefix}"))
 }
 
 /// Computes lowercase hexadecimal SHA-256 of `bytes`.
@@ -270,4 +287,60 @@ fn percent_encode_segment(segment: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod public_url_tests {
+    use super::*;
+
+    fn url_for(prefix: &str, key: &str) -> Result<String> {
+        S3Settings {
+            public_url_prefix: prefix.to_string(),
+            ..Default::default()
+        }
+        .public_url(key)
+    }
+
+    #[test]
+    fn bare_domain_defaults_to_https() {
+        assert_eq!(url_for("icybit.cn", "a/b.png").unwrap(), "https://icybit.cn/a/b.png");
+    }
+
+    #[test]
+    fn domain_with_path() {
+        assert_eq!(url_for("icybit.cn/6767", "a.png").unwrap(), "https://icybit.cn/6767/a.png");
+        assert_eq!(url_for("icybit.cn/6767/", "a.png").unwrap(), "https://icybit.cn/6767/a.png");
+    }
+
+    #[test]
+    fn explicit_schemes_are_kept() {
+        assert_eq!(
+            url_for("https://cdn.example.com/x", "a.png").unwrap(),
+            "https://cdn.example.com/x/a.png"
+        );
+        assert_eq!(
+            url_for("http://cdn.example.com", "a.png").unwrap(),
+            "http://cdn.example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn scheme_relative_uses_https() {
+        assert_eq!(url_for("//icybit.cn", "a.png").unwrap(), "https://icybit.cn/a.png");
+    }
+
+    #[test]
+    fn rejects_other_schemes_and_empty_host() {
+        assert!(url_for("ftp://icybit.cn", "a.png").is_err());
+        assert!(url_for("https://", "a.png").is_err());
+        assert!(url_for("/6767", "a.png").is_err());
+    }
+
+    #[test]
+    fn key_segments_are_encoded() {
+        assert_eq!(
+            url_for("icybit.cn/p", "my dir/a b.png").unwrap(),
+            "https://icybit.cn/p/my%20dir/a%20b.png"
+        );
+    }
 }

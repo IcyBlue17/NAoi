@@ -54,7 +54,7 @@ impl SettingsModalState {
             s3_region_input: cx.new(|cx| InputState::new(window, cx).placeholder("us-east-1")),
             s3_bucket_input: cx.new(|cx| InputState::new(window, cx).placeholder("my-bucket")),
             s3_cdn_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://cdn.example.com")),
+                .new(|cx| InputState::new(window, cx).placeholder("cdn.example.com/path")),
             s3_key_template_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("{year}/{month}/{hash}.{ext}")
             }),
