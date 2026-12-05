@@ -91,6 +91,15 @@ else
   exit 1
 fi
 
+if [ -n "${NAOI_SIGNING_CERT_SHA1:-}" ] && [ "$SIGNING_MODE" = "self-signed" ]; then
+  if [ "$CERT_SHA1" = "$NAOI_SIGNING_CERT_SHA1" ]; then
+    :
+  else
+    echo "signing certificate $CERT_SHA1 does not match pinned $NAOI_SIGNING_CERT_SHA1" >&2
+    exit 1
+  fi
+fi
+
 echo "Signing NAoi.app with identity '$SIGNING_IDENTITY' (SHA-1: $CERT_SHA1, mode: $SIGNING_MODE)"
 
 if [ "$SIGNING_MODE" = "developer-id" ]; then

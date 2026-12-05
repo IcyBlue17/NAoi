@@ -473,6 +473,8 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 
 - `.github/workflows/ci.yml` 在每次提交和 PR 时运行 `linux-check`（反 AI 腔与依赖许可检查、`clippy`、工作区测试、Xvfb 无头启动测试）以及 `macos-arm64-dmg`（仅构建 Apple Silicon `aarch64-apple-darwin` 发行包与 `.dmg` 镜像，推送 `v*` 标签时自动发布 GitHub Release）。
 - `scripts/package-macos-dmg.sh` 结合 `macos/Info.plist` 与 `assets/icons/NAoi.png` 生成 `NAoi.app` 和压缩 `.dmg`，固定包标识为 `io.github.icyblue17.naoi` 并绑定签名证书叶节点 SHA-1 指纹，避免 macOS 钥匙串权限在升级后失效；签名凭据仅保存在 GitHub Secrets（`MACOS_SIGNING_CERT_P12`、`MACOS_SIGNING_CERT_PASSWORD` 或可选 `APPLE_DEV_ID_*` 与公证凭据），不写入仓库。
+- 发版签名证书固定为一张自签证书 `NAoi Code Signing`，SHA-1 `6EA0A3B8DA57D0FB285074A2D912E7F068F31EBB`，写在 `ci.yml` 的 `NAOI_SIGNING_CERT_SHA1` 里。CI 导入证书后核对指纹，不一致直接失败，证书过期也失败，剩不到 180 天时给出警告。不要替换 `MACOS_SIGNING_CERT_P12`：换证书后指定要求跟着变，所有已安装用户的钥匙串授权会失效。确实要换时，同时改 `NAOI_SIGNING_CERT_SHA1` 和 `scripts/install-macos.sh` 里的 `PINNED_CERT_SHA1`。
+- 自签证书挡不住 Gatekeeper：浏览器下载的文件带隔离标记，每个新版本第一次打开都会被拦。`scripts/install-macos.sh` 用 `curl` 下载，不带隔离标记，校验 SHA-256 和证书指纹后装到 `/Applications`，README 里给出一行安装命令。彻底去掉拦截需要 Apple Developer ID 加公证，CI 已支持，配置 `APPLE_DEV_ID_*` 和 `APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD` 即可，但证书会因此换掉，用户需要重新授权一次钥匙串。
 
 
 ---
@@ -483,8 +485,10 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 
 ### 12.1 决定
 
-- 连接用内置的 `russh`（纯 Rust，`ring` 后端），不调用系统的 `ssh`。认证顺序：ssh-agent，`~/.ssh/config` 里的 `IdentityFile` 与默认私钥（未加密的），最后是密码。密码只在认证失败后输入，不保存。
-- 读取 `~/.ssh/config` 的 `Host`、`HostName`、`User`、`Port`、`IdentityFile`，主机别名可以直接填。
+- 连接用内置的 `russh`（纯 Rust，`ring` 后端），不调用系统的 `ssh`。认证顺序：ssh-agent，`~/.ssh/config` 里的 `IdentityFile`（没写时用默认的 `id_ed25519`、`id_ecdsa`、`id_rsa`，只能是未加密的），最后是密码。密码只在认证失败后输入。
+- ssh-agent 的选择和 OpenSSH 一致：`IdentityAgent` 写了就只用它（`none` 表示不用 agent，`SSH_AUTH_SOCK` 表示用环境变量）；没写时先用 `SSH_AUTH_SOCK`，再试 1Password 的 agent（macOS 是 `~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`，Linux 是 `~/.1password/agent.sock`），因为从 Dock 打开的应用拿不到 shell 里设置的 `SSH_AUTH_SOCK`，拿到的 launchd agent 通常是空的。Windows 用 `\\.\pipe\openssh-ssh-agent`（1Password 也用这个）再试 Pageant。
+- `IdentityFile` 可以指向公钥（`.pub`，1Password 推荐的写法）：agent 里对应的密钥先试；加上 `IdentitiesOnly yes` 时只试这些。agent 里密钥多时服务器会在 `MaxAuthTries`（默认 6）次后断开，报错里会提示这样配置。
+- 读取 `~/.ssh/config` 的 `Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentityAgent`、`IdentitiesOnly` 和 `Include`（相对路径以 `~/.ssh` 为准，文件名可用 `*`），支持 `~`、`%d`、`%h`、`%n`、`%r`、`%u` 和 `${VAR}`。`Match` 块不支持，会被忽略。主机别名可以直接填。
 - `~/.ssh/known_hosts` 采用 accept-new：没见过的主机自动记下，指纹变了拒绝连接。
 - 远程服务端是 `naoi-server`（`crates/naoi-server`，不依赖 GPUI）。第一次连接时由远程机器自己用 `curl`（没有就用 `wget`）从 GitHub Release 下载到 `~/.naoi_server/naoi-server-<版本>`，之后直接使用。只提供 Linux x86_64 和 aarch64，其他系统提示 `远程系统不支持`。
 - 协议是 4 字节大端长度加 JSON，经 ssh 的 exec 通道走远程进程的 stdin 和 stdout，stderr 留给日志。握手时检查协议版本。
