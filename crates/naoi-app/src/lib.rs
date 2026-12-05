@@ -1182,7 +1182,9 @@ mod tests {
             // 2. Open settings (Cmd+,) and configure S3
             window.press("secondary-,", cx);
             assert!(app.read(cx).is_settings_open());
+            window.click("settings-nav-images", cx);
             window.click("settings-image-mode-s3", cx);
+            window.click("settings-nav-s3", cx);
             window.click("settings-s3-path-style", cx);
 
             window.click("settings-s3-endpoint", cx);
@@ -1460,6 +1462,25 @@ mod tests {
             // Banner config button opens Settings modal
             window.click("s3-banner-config-btn", cx);
             assert!(app.read(cx).is_settings_open());
+            window.render_frame(cx);
+            assert_eq!(
+                app.read(cx).settings_category(),
+                Some(crate::settings_modal::SettingsCategory::S3)
+            );
+            assert!(window.try_find("settings-s3-endpoint").is_some());
+            assert!(window.try_find("settings-theme-day").is_none());
+            window.click("settings-nav-general", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-theme-day").is_some());
+            assert!(window.try_find("settings-s3-endpoint").is_none());
+            window.click("settings-close-btn", cx);
+
+            // Cmd+, opens on 通用
+            window.press("secondary-,", cx);
+            assert_eq!(
+                app.read(cx).settings_category(),
+                Some(crate::settings_modal::SettingsCategory::General)
+            );
             window.click("settings-close-btn", cx);
             assert!(!app.read(cx).is_settings_open());
 
@@ -1907,6 +1928,7 @@ mod tests {
         // 3. Switch editor image_mode to S3 and paste -> real-time reflection in 图床 panel
         cx.update_window(handle.into(), |_, window, cx| {
             window.click("s3-open-settings-btn", cx);
+            window.click("settings-nav-images", cx);
             window.click("settings-image-mode-s3", cx);
             window.click("settings-save-btn", cx);
 

@@ -19,7 +19,7 @@ use crate::remote_passwords::{
     MemoryPasswordStore, PasswordPlan, PasswordStore, connect_with_saved_password,
     default_password_store, password_key,
 };
-use crate::settings_modal::SettingsModalState;
+use crate::settings_modal::{SettingsCategory, SettingsModalState};
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, Font, FontFallbacks, PromptLevel, InteractiveElement, IntoElement, KeyBinding,
@@ -1799,11 +1799,38 @@ impl NaoiApp {
             self.close_settings(window, cx);
             return;
         }
+        self.open_settings_at(SettingsCategory::General, window, cx);
+    }
+
+    pub fn open_settings_at(
+        &mut self,
+        category: SettingsCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlay.close();
         self.settings_modal
-            .open_with(&self.settings, &self.cred_store, window, cx);
-        window.focus(&self.settings_modal.local_dir_input.focus_handle(cx), cx);
+            .open_with(&self.settings, &self.cred_store, category, window, cx);
+        window.focus(&self.settings_modal.first_input().focus_handle(cx), cx);
         cx.notify();
+    }
+
+    pub fn select_settings_category(
+        &mut self,
+        category: SettingsCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_modal.open || self.settings_modal.category == category {
+            return;
+        }
+        self.settings_modal.category = category;
+        window.focus(&self.settings_modal.first_input().focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub fn settings_category(&self) -> Option<SettingsCategory> {
+        self.settings_modal.open.then_some(self.settings_modal.category)
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1819,6 +1846,8 @@ impl NaoiApp {
         let output = match self.settings_modal.collect_output(&self.settings, cx) {
             Ok(out) => out,
             Err(err) => {
+                // 目前只有 S3 的字段会校验失败，切过去让用户看到出错的输入框
+                self.settings_modal.category = SettingsCategory::S3;
                 self.settings_modal.error_message = Some(err);
                 cx.notify();
                 return;
@@ -4939,7 +4968,7 @@ impl NaoiApp {
                     cx.notify();
                 }),
                 on_open_s3_settings: Box::new(|this, window, cx| {
-                    this.open_settings(window, cx);
+                    this.open_settings_at(SettingsCategory::S3, window, cx);
                 }),
                 on_pick_s3_upload: Box::new(|this, _, cx| {
                     this.trigger_s3_pick_upload(cx);
@@ -5493,6 +5522,7 @@ impl Render for NaoiApp {
                 mutate(&mut this.settings_modal);
                 cx.notify();
             },
+            Self::select_settings_category,
             cx,
         );
 
