@@ -483,8 +483,10 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 
 ### 12.1 决定
 
-- 连接用内置的 `russh`（纯 Rust，`ring` 后端），不调用系统的 `ssh`。认证顺序：ssh-agent，`~/.ssh/config` 里的 `IdentityFile` 与默认私钥（未加密的），最后是密码。密码只在认证失败后输入，不保存。
-- 读取 `~/.ssh/config` 的 `Host`、`HostName`、`User`、`Port`、`IdentityFile`，主机别名可以直接填。
+- 连接用内置的 `russh`（纯 Rust，`ring` 后端），不调用系统的 `ssh`。认证顺序：ssh-agent，`~/.ssh/config` 里的 `IdentityFile`（没写时用默认的 `id_ed25519`、`id_ecdsa`、`id_rsa`，只能是未加密的），最后是密码。密码只在认证失败后输入。
+- ssh-agent 的选择和 OpenSSH 一致：`IdentityAgent` 写了就只用它（`none` 表示不用 agent，`SSH_AUTH_SOCK` 表示用环境变量）；没写时先用 `SSH_AUTH_SOCK`，再试 1Password 的 agent（macOS 是 `~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`，Linux 是 `~/.1password/agent.sock`），因为从 Dock 打开的应用拿不到 shell 里设置的 `SSH_AUTH_SOCK`，拿到的 launchd agent 通常是空的。Windows 用 `\\.\pipe\openssh-ssh-agent`（1Password 也用这个）再试 Pageant。
+- `IdentityFile` 可以指向公钥（`.pub`，1Password 推荐的写法）：agent 里对应的密钥先试；加上 `IdentitiesOnly yes` 时只试这些。agent 里密钥多时服务器会在 `MaxAuthTries`（默认 6）次后断开，报错里会提示这样配置。
+- 读取 `~/.ssh/config` 的 `Host`、`HostName`、`User`、`Port`、`IdentityFile`、`IdentityAgent`、`IdentitiesOnly` 和 `Include`（相对路径以 `~/.ssh` 为准，文件名可用 `*`），支持 `~`、`%d`、`%h`、`%n`、`%r`、`%u` 和 `${VAR}`。`Match` 块不支持，会被忽略。主机别名可以直接填。
 - `~/.ssh/known_hosts` 采用 accept-new：没见过的主机自动记下，指纹变了拒绝连接。
 - 远程服务端是 `naoi-server`（`crates/naoi-server`，不依赖 GPUI）。第一次连接时由远程机器自己用 `curl`（没有就用 `wget`）从 GitHub Release 下载到 `~/.naoi_server/naoi-server-<版本>`，之后直接使用。只提供 Linux x86_64 和 aarch64，其他系统提示 `远程系统不支持`。
 - 协议是 4 字节大端长度加 JSON，经 ssh 的 exec 通道走远程进程的 stdin 和 stdout，stderr 留给日志。握手时检查协议版本。

@@ -2,7 +2,7 @@
 // and exposes a blocking request API on top of the async transport.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -308,9 +308,7 @@ impl RemoteClient {
             }) => {
                 if protocol_version != PROTOCOL_VERSION {
                     client.disconnect();
-                    bail!(
-                        "协议版本不一致：本机 {PROTOCOL_VERSION}，远程 {protocol_version}"
-                    );
+                    bail!("协议版本不一致：本机 {PROTOCOL_VERSION}，远程 {protocol_version}");
                 }
                 client.server_version = server_version;
                 client.home_dir = home_dir;
@@ -433,7 +431,7 @@ async fn run_channel(
 ) {
     let mut decoder = FrameDecoder::new();
     'outer: loop {
-        tokio::select!{
+        tokio::select! {
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) => {
                     decoder.push(&data);
@@ -606,6 +604,10 @@ async fn open_server_channel(
     Ok((handle, channel))
 }
 
+/// Server-side `MaxAuthTries` is 6 by default. When a password is waiting, stop offering keys
+/// early so the password still gets its turn.
+const MAX_KEY_ATTEMPTS_BEFORE_PASSWORD: usize = 5;
+
 async fn authenticate(
     handle: &mut SshHandle,
     user: &str,
@@ -613,70 +615,197 @@ async fn authenticate(
     password: Option<&str>,
 ) -> Result<()> {
     let mut details: Vec<String> = Vec::new();
+    let home = dirs::home_dir();
 
-    // ssh-agent
-    match connect_agent().await {
-        Some(mut agent) => match agent.request_identities().await {
-            Ok(identities) => {
-                if identities.is_empty() {
-                    details.push("ssh-agent 里没有密钥".to_string());
-                }
-                for identity in identities {
-                    let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity else {
-                        continue;
-                    };
-                    let hash = rsa_hash(handle, key.algorithm().is_rsa()).await;
-                    match handle
-                        .authenticate_publickey_with(user, key, hash, &mut agent)
-                        .await
-                    {
-                        Ok(res) if res.success() => return Ok(()),
-                        Ok(_) => {}
-                        Err(err) => details.push(format!("ssh-agent 签名失败：{err}")),
-                    }
-                }
-            }
-            Err(err) => details.push(format!("读取 ssh-agent 失败：{err}")),
-        },
-        None => details.push("没有可用的 ssh-agent".to_string()),
+    // Key files to use. Like OpenSSH, the default names only count when the config names none.
+    let mut key_paths: Vec<PathBuf> = Vec::new();
+    for path in &target.identity_files {
+        if !key_paths.contains(path) {
+            key_paths.push(path.clone());
+        }
     }
-
-    // key files
-    let mut candidates: Vec<PathBuf> = target.identity_files.clone();
-    if let Some(home) = dirs::home_dir() {
+    if key_paths.is_empty()
+        && let Some(home) = &home
+    {
         for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            candidates.push(home.join(".ssh").join(name));
+            key_paths.push(home.join(".ssh").join(name));
         }
     }
-    let mut seen = Vec::new();
-    let mut found_key_file = false;
-    for path in candidates {
-        if seen.contains(&path) || !path.is_file() {
-            continue;
-        }
-        seen.push(path.clone());
-        found_key_file = true;
-        let key = match russh::keys::load_secret_key(&path, None) {
-            Ok(k) => k,
+    // Public halves of those keys: they pick which agent keys go first (all of them, or the
+    // only ones offered with `IdentitiesOnly yes`). 1Password's docs have users point
+    // `IdentityFile` at a `.pub` file for exactly this.
+    let wanted: Vec<PublicKey> = key_paths.iter().filter_map(|p| public_half(p)).collect();
+    let only_wanted = target.identities_only && !target.identity_files.is_empty();
+
+    let budget = if password.is_some() {
+        MAX_KEY_ATTEMPTS_BEFORE_PASSWORD
+    } else {
+        usize::MAX
+    };
+    let mut attempts = 0usize;
+    let mut tried: Vec<PublicKey> = Vec::new();
+    let mut closed = false;
+
+    // ssh-agents
+    let sources = agent_sources(target, home.as_deref());
+    if sources.is_empty() {
+        details.push(match target.identity_agent.as_deref() {
+            Some(a) if a.eq_ignore_ascii_case("none") => {
+                "ssh config 里 IdentityAgent 是 none，没用 ssh-agent".to_string()
+            }
+            _ => "没有可用的 ssh-agent（SSH_AUTH_SOCK 没设置，也没找到 1Password 的 agent）"
+                .to_string(),
+        });
+    }
+    'agents: for source in sources {
+        let mut agent = match source.connect().await {
+            Ok(a) => a,
             Err(err) => {
-                details.push(format!("无法使用 {}：{err}", path.display()));
+                if source.explicit {
+                    details.push(format!("连不上 {}：{err}", source.label));
+                }
                 continue;
             }
         };
-        let hash = rsa_hash(handle, key.algorithm().is_rsa()).await;
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        match handle.authenticate_publickey(user, key).await {
-            Ok(res) if res.success() => return Ok(()),
-            Ok(_) => details.push(format!("服务器不接受 {}", path.display())),
-            Err(err) => details.push(format!("{} 认证出错：{err}", path.display())),
+        let identities = match agent.request_identities().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                details.push(format!("读取 {} 失败：{err}", source.label));
+                continue;
+            }
+        };
+        let mut keys: Vec<PublicKey> = identities
+            .into_iter()
+            .filter_map(|identity| match identity {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            details.push(format!(
+                "{} 里没有密钥{}",
+                source.label,
+                source.empty_hint()
+            ));
+            continue;
+        }
+        let total = keys.len();
+        if only_wanted {
+            keys.retain(|k| contains_key(&wanted, k));
+        } else {
+            // Stable sort: keys named in the config first, the rest in agent order.
+            keys.sort_by_key(|k| !contains_key(&wanted, k));
+        }
+        keys.retain(|k| !contains_key(&tried, k));
+        if keys.is_empty() {
+            if only_wanted {
+                details.push(format!(
+                    "{} 有 {total} 个密钥，但都不是 IdentityFile 指定的（IdentitiesOnly yes）",
+                    source.label
+                ));
+            }
+            continue;
+        }
+        let mut refused = 0usize;
+        for key in keys {
+            if attempts >= budget {
+                break 'agents;
+            }
+            attempts += 1;
+            tried.push(key.clone());
+            let hash = rsa_hash(handle, key.algorithm().is_rsa()).await;
+            match handle
+                .authenticate_publickey_with(user, key, hash, &mut agent)
+                .await
+            {
+                Ok(res) if res.success() => return Ok(()),
+                Ok(_) => refused += 1,
+                Err(err) => details.push(format!("{} 签名失败：{err}", source.label)),
+            }
+            if handle.is_closed() {
+                closed = true;
+                break 'agents;
+            }
+        }
+        if refused > 0 {
+            details.push(format!(
+                "服务器不接受 {} 里的 {refused} 个密钥",
+                source.label
+            ));
         }
     }
 
-    if !found_key_file {
+    // key files
+    let mut found_key_file = false;
+    if !closed {
+        for path in &key_paths {
+            if attempts >= budget {
+                break;
+            }
+            let private = match path.extension() {
+                // A `.pub` IdentityFile names a key that lives in an agent; use the private
+                // half next to it only if there is one.
+                Some(ext) if ext == "pub" => path.with_extension(""),
+                _ => path.clone(),
+            };
+            if !private.is_file() {
+                continue;
+            }
+            found_key_file = true;
+            if public_half(&private).is_some_and(|k| contains_key(&tried, &k)) {
+                continue;
+            }
+            let key = match russh::keys::load_secret_key(&private, None) {
+                Ok(k) => k,
+                Err(russh::keys::Error::KeyIsEncrypted) => {
+                    details.push(format!(
+                        "{} 有密码保护，NAoi 不能解开它，请把它加进 ssh-agent",
+                        private.display()
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    details.push(format!("无法使用 {}：{err}", private.display()));
+                    continue;
+                }
+            };
+            let public = key.public_key().clone();
+            if contains_key(&tried, &public) {
+                continue;
+            }
+            attempts += 1;
+            tried.push(public);
+            let hash = rsa_hash(handle, key.algorithm().is_rsa()).await;
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            match handle.authenticate_publickey(user, key).await {
+                Ok(res) if res.success() => return Ok(()),
+                Ok(_) => details.push(format!("服务器不接受 {}", private.display())),
+                Err(err) => details.push(format!("{} 认证出错：{err}", private.display())),
+            }
+            if handle.is_closed() {
+                closed = true;
+                break;
+            }
+        }
+    }
+
+    if !found_key_file && tried.is_empty() {
         details.push(
             "没找到私钥文件（~/.ssh/id_ed25519、id_ecdsa、id_rsa 或 ssh config 里的 IdentityFile）"
                 .to_string(),
         );
+    }
+
+    if closed {
+        details.push(format!(
+            "试了 {attempts} 个密钥后服务器断开了连接，多半是超过了它的 MaxAuthTries。请在 ~/.ssh/config 里给这台主机写上 IdentityFile（可以是从 1Password 导出的 .pub 公钥）并加上 IdentitiesOnly yes"
+        ));
+        return Err(AuthFailed {
+            user: user.to_string(),
+            details,
+            password_tried: true,
+        }
+        .into());
     }
 
     // password
@@ -698,6 +827,23 @@ async fn authenticate(
     .into())
 }
 
+fn contains_key(list: &[PublicKey], key: &PublicKey) -> bool {
+    list.iter().any(|k| k.key_data() == key.key_data())
+}
+
+/// Public key for an IdentityFile: the file itself when it is a `.pub`, otherwise the `.pub`
+/// next to it.
+fn public_half(path: &Path) -> Option<PublicKey> {
+    let pub_path = if path.extension().is_some_and(|e| e == "pub") {
+        path.to_path_buf()
+    } else {
+        let mut p = path.as_os_str().to_owned();
+        p.push(".pub");
+        PathBuf::from(p)
+    };
+    russh::keys::load_public_key(&pub_path).ok()
+}
+
 async fn rsa_hash(handle: &SshHandle, is_rsa: bool) -> Option<HashAlg> {
     if !is_rsa {
         return None;
@@ -710,38 +856,184 @@ async fn rsa_hash(handle: &SshHandle, is_rsa: bool) -> Option<HashAlg> {
         .flatten()
 }
 
-#[cfg(unix)]
-async fn connect_agent()
--> Option<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>>
-{
-    russh::keys::agent::client::AgentClient::connect_env()
-        .await
-        .ok()
-        .map(|a| a.dynamic())
+type DynAgent = russh::keys::agent::client::AgentClient<
+    Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+>;
+
+/// Where 1Password's ssh-agent listens on macOS. GUI apps on macOS do not inherit the
+/// `SSH_AUTH_SOCK` set in shell profiles, and the launchd agent they get is usually empty.
+pub const ONEPASSWORD_AGENT_MACOS: &str =
+    "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock";
+/// Where 1Password's ssh-agent listens on Linux (also a common symlink on macOS).
+pub const ONEPASSWORD_AGENT_LINUX: &str = ".1password/agent.sock";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentAddr {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Socket(PathBuf),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Pipe(String),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Pageant,
+}
+
+#[derive(Debug, Clone)]
+struct AgentSource {
+    label: String,
+    addr: AgentAddr,
+    /// Named by IdentityAgent or SSH_AUTH_SOCK, so failing to connect is worth reporting.
+    explicit: bool,
+    onepassword: bool,
+}
+
+impl AgentSource {
+    #[cfg_attr(windows, allow(dead_code))]
+    fn socket(path: PathBuf, explicit: bool) -> Self {
+        let onepassword = is_onepassword_path(&path);
+        let label = if onepassword {
+            "1Password 的 ssh-agent".to_string()
+        } else {
+            format!("ssh-agent（{}）", path.display())
+        };
+        Self {
+            label,
+            addr: AgentAddr::Socket(path),
+            explicit,
+            onepassword,
+        }
+    }
+
+    fn empty_hint(&self) -> &'static str {
+        if self.onepassword {
+            "（请确认 1Password 已解锁，设置 → 开发者 里开了“使用 SSH agent”，并且密钥在允许的保险库里）"
+        } else {
+            ""
+        }
+    }
+
+    async fn connect(&self) -> Result<DynAgent, russh::keys::Error> {
+        match &self.addr {
+            #[cfg(unix)]
+            AgentAddr::Socket(path) => {
+                Ok(russh::keys::agent::client::AgentClient::connect_uds(path)
+                    .await?
+                    .dynamic())
+            }
+            #[cfg(windows)]
+            AgentAddr::Pipe(name) => Ok(
+                russh::keys::agent::client::AgentClient::connect_named_pipe(name)
+                    .await?
+                    .dynamic(),
+            ),
+            #[cfg(windows)]
+            AgentAddr::Pageant => Ok(russh::keys::agent::client::AgentClient::connect_pageant()
+                .await?
+                .dynamic()),
+            #[allow(unreachable_patterns)]
+            _ => Err(russh::keys::Error::AgentFailure),
+        }
+    }
+}
+
+fn is_onepassword_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("1password")
+}
+
+/// Agents to try, in order. Like OpenSSH, `IdentityAgent` from the ssh config wins over
+/// `SSH_AUTH_SOCK`. Without `IdentityAgent`, 1Password's agent is tried after `SSH_AUTH_SOCK`
+/// so it works for apps started from the Dock too.
+fn agent_sources(target: &RemoteTarget, home: Option<&Path>) -> Vec<AgentSource> {
+    let env_sock = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty());
+    agent_sources_with(
+        target.identity_agent.as_deref(),
+        env_sock.map(PathBuf::from),
+        home,
+    )
+}
+
+fn agent_sources_with(
+    identity_agent: Option<&str>,
+    env_sock: Option<PathBuf>,
+    home: Option<&Path>,
+) -> Vec<AgentSource> {
+    let mut out: Vec<AgentSource> = Vec::new();
+    let mut add_fallbacks = true;
+    match identity_agent {
+        Some(a) if a.eq_ignore_ascii_case("none") => return out,
+        Some("SSH_AUTH_SOCK") | None => {
+            if let Some(sock) = env_sock {
+                push_unique(&mut out, platform_source(sock, true));
+            }
+        }
+        Some(path) => {
+            add_fallbacks = false;
+            push_unique(&mut out, platform_source(PathBuf::from(path), true));
+        }
+    }
+    if add_fallbacks {
+        for source in default_sources(home) {
+            push_unique(&mut out, source);
+        }
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<AgentSource>, source: AgentSource) {
+    let same = |a: &AgentAddr, b: &AgentAddr| match (a, b) {
+        (AgentAddr::Socket(x), AgentAddr::Socket(y)) => {
+            x == y
+                || matches!((std::fs::canonicalize(x), std::fs::canonicalize(y)), (Ok(p), Ok(q)) if p == q)
+        }
+        _ => a == b,
+    };
+    if !out.iter().any(|s| same(&s.addr, &source.addr)) {
+        out.push(source);
+    }
 }
 
 #[cfg(windows)]
-async fn connect_agent()
--> Option<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>>
-{
-    if let Ok(a) = russh::keys::agent::client::AgentClient::connect_named_pipe(
-        r"\\.\pipe\openssh-ssh-agent",
-    )
-    .await
-    {
-        return Some(a.dynamic());
+fn platform_source(path: PathBuf, explicit: bool) -> AgentSource {
+    let name = path.to_string_lossy().into_owned();
+    AgentSource {
+        label: format!("ssh-agent（{name}）"),
+        addr: AgentAddr::Pipe(name),
+        explicit,
+        onepassword: false,
     }
-    russh::keys::agent::client::AgentClient::connect_pageant()
-        .await
-        .ok()
-        .map(|a| a.dynamic())
 }
 
-#[cfg(not(any(unix, windows)))]
-async fn connect_agent()
--> Option<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>>
-{
-    None
+#[cfg(not(windows))]
+fn platform_source(path: PathBuf, explicit: bool) -> AgentSource {
+    AgentSource::socket(path, explicit)
+}
+
+#[cfg(windows)]
+fn default_sources(_home: Option<&Path>) -> Vec<AgentSource> {
+    // 1Password on Windows serves the standard OpenSSH pipe.
+    vec![
+        platform_source(PathBuf::from(r"\\.\pipe\openssh-ssh-agent"), false),
+        AgentSource {
+            label: "Pageant".to_string(),
+            addr: AgentAddr::Pageant,
+            explicit: false,
+            onepassword: false,
+        },
+    ]
+}
+
+#[cfg(not(windows))]
+fn default_sources(home: Option<&Path>) -> Vec<AgentSource> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    [ONEPASSWORD_AGENT_MACOS, ONEPASSWORD_AGENT_LINUX]
+        .iter()
+        .map(|rel| home.join(rel))
+        .filter(|p| p.exists())
+        .map(|p| AgentSource::socket(p, false))
+        .collect()
 }
 
 /// POSIX sh script run on the remote host. Prints the server path on success.
@@ -875,7 +1167,10 @@ mod tests {
             "认证失败（用户 root）：ssh-agent 里没有密钥。请输入密码后再连接一次"
         );
         err.password_tried = true;
-        assert_eq!(err.to_string(), "认证失败（用户 root）：ssh-agent 里没有密钥");
+        assert_eq!(
+            err.to_string(),
+            "认证失败（用户 root）：ssh-agent 里没有密钥"
+        );
     }
 
     #[test]
@@ -902,5 +1197,49 @@ mod tests {
     fn deploy_script_names_release_asset() {
         assert!(DEPLOY_SCRIPT.contains("naoi-server-$ver-linux-$arch.gz"));
         assert!(DEPLOY_SCRIPT.contains(".naoi_server"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_order_follows_identity_agent_then_onepassword() {
+        let home = tempfile::tempdir().unwrap();
+        let op = home.path().join(ONEPASSWORD_AGENT_MACOS);
+        std::fs::create_dir_all(op.parent().unwrap()).unwrap();
+        std::fs::write(&op, "").unwrap();
+        let env = Some(PathBuf::from("/tmp/launchd.sock"));
+        let addrs = |srcs: Vec<AgentSource>| -> Vec<AgentAddr> {
+            srcs.into_iter().map(|s| s.addr).collect()
+        };
+
+        // No IdentityAgent: SSH_AUTH_SOCK first, then 1Password.
+        assert_eq!(
+            addrs(agent_sources_with(None, env.clone(), Some(home.path()))),
+            vec![
+                AgentAddr::Socket("/tmp/launchd.sock".into()),
+                AgentAddr::Socket(op.clone())
+            ]
+        );
+        // IdentityAgent wins and nothing else is tried.
+        assert_eq!(
+            addrs(agent_sources_with(
+                Some("/x/agent.sock"),
+                env.clone(),
+                Some(home.path())
+            )),
+            vec![AgentAddr::Socket("/x/agent.sock".into())]
+        );
+        // Same socket is not tried twice.
+        let srcs = agent_sources_with(op.to_str(), env.clone(), Some(home.path()));
+        assert_eq!(srcs.len(), 1);
+        assert!(srcs[0].onepassword);
+        assert!(agent_sources_with(Some("none"), env.clone(), Some(home.path())).is_empty());
+        assert_eq!(
+            addrs(agent_sources_with(
+                Some("SSH_AUTH_SOCK"),
+                None,
+                Some(home.path())
+            )),
+            vec![AgentAddr::Socket(op)]
+        );
     }
 }
