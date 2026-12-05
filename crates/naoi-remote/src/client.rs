@@ -100,6 +100,9 @@ impl std::fmt::Display for AuthFailed {
         if !self.details.is_empty() {
             write!(f, "：{}", self.details.join("；"))?;
         }
+        if !self.password_tried {
+            write!(f, "。请输入密码后再连接一次")?;
+        }
         Ok(())
     }
 }
@@ -646,11 +649,13 @@ async fn authenticate(
         }
     }
     let mut seen = Vec::new();
+    let mut found_key_file = false;
     for path in candidates {
         if seen.contains(&path) || !path.is_file() {
             continue;
         }
         seen.push(path.clone());
+        found_key_file = true;
         let key = match russh::keys::load_secret_key(&path, None) {
             Ok(k) => k,
             Err(err) => {
@@ -665,6 +670,13 @@ async fn authenticate(
             Ok(_) => details.push(format!("服务器不接受 {}", path.display())),
             Err(err) => details.push(format!("{} 认证出错：{err}", path.display())),
         }
+    }
+
+    if !found_key_file {
+        details.push(
+            "没找到私钥文件（~/.ssh/id_ed25519、id_ecdsa、id_rsa 或 ssh config 里的 IdentityFile）"
+                .to_string(),
+        );
     }
 
     // password
@@ -756,14 +768,22 @@ else
   mkdir -p "$dir"
   url="$base/v$ver/naoi-server-$ver-linux-$arch.gz"
   tmp="$dir/.download.$$"
+  gz="$tmp.gz"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" | gunzip > "$tmp" || { rm -f "$tmp"; echo "下载失败：$url" >&2; exit 5; }
+    ok=0; curl -fsSL -o "$gz" "$url" 2>/dev/null || ok=$?
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- "$url" | gunzip > "$tmp" || { rm -f "$tmp"; echo "下载失败：$url" >&2; exit 5; }
+    ok=0; wget -q -O "$gz" "$url" 2>/dev/null || ok=$?
   else
     echo "远程主机上没有 curl 或 wget" >&2
     exit 4
   fi
+  if [ "$ok" -ne 0 ]; then
+    rm -f "$gz"
+    echo "下载失败：$url（文件不存在或无法访问；仓库是私有的话 Release 文件不能匿名下载）" >&2
+    exit 5
+  fi
+  gunzip -c "$gz" > "$tmp" || { rm -f "$gz" "$tmp"; echo "解压失败：$url" >&2; exit 5; }
+  rm -f "$gz"
   chmod +x "$tmp"
   mv "$tmp" "$dest"
 fi
@@ -842,6 +862,21 @@ pub fn sh_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_failure_asks_for_password_until_one_was_tried() {
+        let mut err = AuthFailed {
+            user: "root".to_string(),
+            details: vec!["ssh-agent 里没有密钥".to_string()],
+            password_tried: false,
+        };
+        assert_eq!(
+            err.to_string(),
+            "认证失败（用户 root）：ssh-agent 里没有密钥。请输入密码后再连接一次"
+        );
+        err.password_tried = true;
+        assert_eq!(err.to_string(), "认证失败（用户 root）：ssh-agent 里没有密钥");
+    }
 
     #[test]
     fn quoting() {
