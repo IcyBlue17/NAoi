@@ -20,6 +20,7 @@ use crate::remote_passwords::{
     default_password_store, password_key,
 };
 use crate::settings_modal::{SettingsCategory, SettingsModalState};
+use crate::ui::{self, ButtonKind};
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, Font, FontFallbacks, PromptLevel, InteractiveElement, IntoElement, KeyBinding,
@@ -30,7 +31,7 @@ use gpui_kit::{
     div, ease_in_out, font, prelude::FluentBuilder, px,
 };
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
-use naoi_editor::{EditorEvent, EditorStyle, ImageUploadStatus, NaoiEditor};
+use naoi_editor::{EditorEvent, EditorStyle, FormatCommand, ImageUploadStatus, NaoiEditor};
 use naoi_md::{
     ArticleMeta, DateSource, ExtractContext, FrontMatterEdits, Inline, TitleSource, export_html,
     export_rich_html, extract_meta, scaffold_new_article_with_filenames, update_front_matter,
@@ -61,7 +62,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const TITLEBAR_HEIGHT_PX: f32 = 38.0;
-pub const TITLEBAR_MENU_WIDTH_PX: f32 = 270.0;
+pub const TITLEBAR_MENU_WIDTH_PX: f32 = 316.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 220.0;
 pub const STATUSBAR_HEIGHT_PX: f32 = 26.0;
 pub const FOCUS_EDITOR_MAX_WIDTH_PX: f32 = 680.0;
@@ -120,6 +121,12 @@ pub mod actions {
             CommitToGit,
             OpenProjectHome,
             ReportIssue,
+            InsertMathBlock,
+            InsertFootnote,
+            InsertHorizontalRule,
+            ZoomInEditor,
+            ZoomOutEditor,
+            ResetEditorZoom,
         ]
     );
 
@@ -187,6 +194,13 @@ pub fn register_keybindings(cx: &mut App) {
         bind("secondary-o", actions::OpenFolder, None, cx),
         bind("secondary-shift-o", actions::ConnectRemote, None, cx),
         bind("secondary-w", actions::CloseWindow, None, cx),
+        bind("secondary-=", actions::ZoomInEditor, None, cx),
+        bind("secondary-+", actions::ZoomInEditor, None, cx),
+        bind("secondary--", actions::ZoomOutEditor, None, cx),
+        bind("secondary-alt-0", actions::ResetEditorZoom, None, cx),
+        bind("secondary-alt-m", actions::InsertMathBlock, None, cx),
+        bind("secondary-alt-f", actions::InsertFootnote, None, cx),
+        bind("secondary-alt--", actions::InsertHorizontalRule, None, cx),
         #[cfg(target_os = "macos")]
         bind("cmd-q", actions::Quit, None, cx),
         #[cfg(not(target_os = "macos"))]
@@ -408,6 +422,7 @@ pub struct NaoiApp {
     has_unsaved_edits: bool,
     clean_disk_content: Option<String>,
     char_count: usize,
+    last_selection_count: usize,
     focus_idle_word_count_visible: bool,
     focus_idle_fade_epoch: usize,
     focus_idle_timer: Option<Task<()>>,
@@ -479,6 +494,7 @@ pub struct NaoiApp {
     failed_upload_queue_ids: HashMap<String, String>,
     s3_items: Vec<S3PanelItem>,
 
+    status_notice_seen: Option<(String, std::time::Instant)>,
     status_notice: Option<String>,
     last_exported_html: Option<String>,
     last_copied_rich_html: Option<String>,
@@ -555,7 +571,10 @@ impl NaoiApp {
 
         let editor = cx.new(|cx| {
             let mut ed = NaoiEditor::new(window, cx);
-            ed.set_style(EditorStyle::from_palette(&palette, focus_mode), cx);
+            ed.set_style(
+                editor_style_for(&palette, focus_mode, settings.editor_font_size),
+                cx,
+            );
             ed.set_paragraph_focus(paragraph_focus, cx);
             ed.set_typewriter_mode(typewriter_mode, cx);
             ed
@@ -573,6 +592,14 @@ impl NaoiApp {
         let focus_handle = cx.focus_handle();
 
         let editor_sub = cx.subscribe(&editor, Self::on_editor_event);
+        // The status bar shows the selection length, so redraw when it changes.
+        let selection_sub = cx.observe(&editor, |this: &mut Self, editor, cx| {
+            let selected = editor.read(cx).selection_char_count();
+            if selected != this.last_selection_count {
+                this.last_selection_count = selected;
+                cx.notify();
+            }
+        });
         let overlay_input_sub = cx.subscribe(&overlay.input, Self::on_overlay_input_event);
         let title_sub = cx.subscribe(&fm_card.title_input, Self::on_fm_title_input_event);
         let date_sub = cx.subscribe(&fm_card.date_input, Self::on_fm_date_input_event);
@@ -636,6 +663,7 @@ impl NaoiApp {
             has_unsaved_edits: false,
             clean_disk_content: None,
             char_count: 0,
+            last_selection_count: 0,
             focus_idle_word_count_visible: false,
             focus_idle_fade_epoch: 0,
             focus_idle_timer: None,
@@ -698,6 +726,7 @@ impl NaoiApp {
             failed_upload_queue_ids: HashMap::new(),
             s3_items: Vec::new(),
             status_notice: None,
+            status_notice_seen: None,
             last_exported_html: None,
             last_copied_rich_html: None,
             exited: false,
@@ -707,6 +736,7 @@ impl NaoiApp {
             extra_subscriptions: Vec::new(),
             _subscriptions: vec![
                 editor_sub,
+                selection_sub,
                 overlay_input_sub,
                 title_sub,
                 date_sub,
@@ -1621,12 +1651,38 @@ impl NaoiApp {
             self.focus_idle_timer = None;
         }
 
-        let palette = self.theme.palette();
-        let focus_mode = self.focus_mode;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_style(EditorStyle::from_palette(&palette, focus_mode), cx);
-        });
+        self.apply_editor_style(cx);
         cx.notify();
+    }
+
+    fn apply_editor_style(&mut self, cx: &mut Context<Self>) {
+        let style = editor_style_for(
+            &self.theme.palette(),
+            self.focus_mode,
+            self.settings.editor_font_size,
+        );
+        self.editor.update(cx, |editor, cx| editor.set_style(style, cx));
+    }
+
+    /// Changes the body text size by `delta` px; `None` goes back to the theme size.
+    pub fn zoom_editor(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let base = self.theme.palette().editor_font_size_px;
+        self.settings.editor_font_size = delta.and_then(|d| {
+            let current = self.settings.editor_font_size.unwrap_or(base);
+            let next = (current + d).clamp(EDITOR_FONT_MIN_PX, EDITOR_FONT_MAX_PX);
+            ((next - base).abs() > f32::EPSILON).then_some(next)
+        });
+        let _ = self.settings.save(&self.app_dirs);
+        self.apply_editor_style(cx);
+        let size = self.settings.editor_font_size.unwrap_or(base);
+        self.status_notice = Some(format!("正文字号 {size:.0}px"));
+        cx.notify();
+    }
+
+    pub fn editor_font_size(&self) -> f32 {
+        self.settings
+            .editor_font_size
+            .unwrap_or_else(|| self.theme.palette().editor_font_size_px)
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -1647,11 +1703,7 @@ impl NaoiApp {
             let _ = self.settings.save(&self.app_dirs);
         }
         self.theme.apply(cx);
-        let palette = self.theme.palette();
-        let focus_mode = self.focus_mode;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_style(EditorStyle::from_palette(&palette, focus_mode), cx);
-        });
+        self.apply_editor_style(cx);
         cx.notify();
     }
 
@@ -2060,6 +2112,7 @@ impl NaoiApp {
 
     pub fn poll_background_events(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        self.expire_status_notice(cx);
 
         let watcher_events: Vec<WorkspaceEvent> = self.backend.drain_local_events();
 
@@ -2123,6 +2176,23 @@ impl NaoiApp {
 
         if changed {
             cx.notify();
+        }
+    }
+
+    /// Short confirmations ("已复制链接") leave the status bar after a few seconds.
+    /// Failures stay until something replaces them.
+    fn expire_status_notice(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        match (&self.status_notice, &self.status_notice_seen) {
+            (None, _) => self.status_notice_seen = None,
+            (Some(msg), Some((seen, at))) if msg == seen => {
+                if !msg.contains("失败") && now.duration_since(*at) >= STATUS_NOTICE_TTL {
+                    self.status_notice = None;
+                    self.status_notice_seen = None;
+                    cx.notify();
+                }
+            }
+            (Some(msg), _) => self.status_notice_seen = Some((msg.clone(), now)),
         }
     }
 
@@ -2607,6 +2677,44 @@ impl NaoiApp {
             let _ = cb.set_text(url);
         }
         self.status_notice = Some("已复制链接".to_string());
+        cx.notify();
+    }
+
+    /// Path of the open article: an absolute path locally, `host:path` when remote.
+    pub fn current_article_path_text(&self) -> Option<String> {
+        let folder = self.selected_folder.as_ref()?;
+        let rel = self.current_article_rel_path.as_ref()?;
+        let path = folder.join(rel).display().to_string();
+        Some(match self.backend.remote() {
+            Some(remote) => format!("{}:{path}", remote.target()),
+            None => path,
+        })
+    }
+
+    pub fn copy_article_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_article_path_text() else {
+            self.status_notice = Some("未选择文章".to_string());
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(path);
+        }
+        self.status_notice = Some("已复制文章路径".to_string());
+        cx.notify();
+    }
+
+    pub fn reveal_article(&mut self, cx: &mut Context<Self>) {
+        if self.backend.remote().is_some() {
+            self.status_notice = Some("远程文章无法在本机显示".to_string());
+        } else if let (Some(folder), Some(rel)) =
+            (&self.selected_folder, &self.current_article_rel_path)
+        {
+            cx.reveal_path(&folder.join(rel));
+        } else {
+            self.status_notice = Some("未选择文章".to_string());
+        }
         cx.notify();
     }
 
@@ -4463,7 +4571,43 @@ impl NaoiApp {
                 self.close_overlay(window, cx);
                 self.disconnect_remote(cx);
             }
+            CommandId::Format(format) => {
+                self.close_overlay(window, cx);
+                self.run_format(format, window, cx);
+            }
+            CommandId::RevealArticle => {
+                self.close_overlay(window, cx);
+                self.reveal_article(cx);
+            }
+            CommandId::CopyArticlePath => {
+                self.close_overlay(window, cx);
+                self.copy_article_path(cx);
+            }
+            CommandId::ZoomIn => {
+                self.close_overlay(window, cx);
+                self.zoom_editor(Some(1.0), cx);
+            }
+            CommandId::ZoomOut => {
+                self.close_overlay(window, cx);
+                self.zoom_editor(Some(-1.0), cx);
+            }
+            CommandId::ZoomReset => {
+                self.close_overlay(window, cx);
+                self.zoom_editor(None, cx);
+            }
         }
+    }
+
+    /// Runs a formatting command on the open article and puts the caret back in the editor.
+    pub fn run_format(&mut self, format: FormatCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.article_selected {
+            return;
+        }
+        self.editor.update(cx, |ed, cx| {
+            ed.apply_format(format, cx);
+        });
+        window.focus(&self.editor.focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn filtered_grouped_articles(&self) -> Vec<DisplayMonthSection> {
@@ -4778,74 +4922,54 @@ impl NaoiApp {
                 .border_r_1()
                 .border_color(palette.border)
                 .child(
-                    div()
-                        .id("left-sidebar-header")
-                        .test_support()
-                        .aria_label("文章")
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .text_color(palette.text)
-                        .child("文章"),
+                    ui::panel_header(palette).child(
+                        div()
+                            .id("left-sidebar-header")
+                            .test_support()
+                            .aria_label("文章")
+                            .text_size(px(13.0))
+                            .text_color(palette.text)
+                            .child("文章"),
+                    ),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .px(px(12.0))
+                        .px(px(ui::PANEL_PX))
                         .py(px(16.0))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .id("left-sidebar-empty")
                                 .test_support()
                                 .aria_label("尚未打开文件夹")
+                                .pb(px(4.0))
+                                .text_size(px(12.0))
                                 .text_color(palette.text_muted)
                                 .child("尚未打开文件夹"),
                         )
                         .child(
-                            div()
-                                .id("open-folder-button")
-                                .role(Role::Button)
-                                .test_support()
-                                .aria_label("打开文件夹")
-                                .cursor_pointer()
-                                .self_start()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.bg_editor)
-                                .hover(|s| s.bg(palette.bg_hover))
-                                .text_color(palette.text)
+                            ui::button("open-folder-button", "打开文件夹", ButtonKind::Primary, palette)
+                                .w_full()
+                                .h(px(28.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_open_folder(cx);
-                                }))
-                                .child("打开文件夹"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id("connect-remote-button")
-                                .role(Role::Button)
-                                .test_support()
-                                .aria_label("连接远程主机")
-                                .cursor_pointer()
-                                .self_start()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.bg_editor)
-                                .hover(|s| s.bg(palette.bg_hover))
-                                .text_color(palette.text)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_connect_remote(window, cx);
-                                }))
-                                .child("连接远程主机"),
+                            ui::button(
+                                "connect-remote-button",
+                                "连接远程主机",
+                                ButtonKind::Secondary,
+                                palette,
+                            )
+                            .w_full()
+                            .h(px(28.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_connect_remote(window, cx);
+                            })),
                         ),
                 )
                 .into_any_element();
@@ -5054,16 +5178,68 @@ impl NaoiApp {
             .flex_col();
 
         if !self.article_selected {
+            let is_mac = cfg!(target_os = "macos");
+            // `None` opens the command palette.
+            let hints: [(&'static str, &'static str, &'static str, Option<CommandId>); 5] = [
+                ("新建文章", "Cmd+N", "Ctrl+N", Some(CommandId::NewArticle)),
+                ("搜索文章", "Cmd+P", "Ctrl+P", Some(CommandId::SearchArticles)),
+                ("命令面板", "Cmd+Shift+P", "Ctrl+Shift+P", None),
+                ("专注状态", "Cmd+\\", "Ctrl+\\", Some(CommandId::ToggleFocusMode)),
+                ("打开设置", "Cmd+,", "Ctrl+,", Some(CommandId::OpenSettings)),
+            ];
             return container
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .id("empty-article-state")
-                        .test_support()
-                        .aria_label("选择或新建一篇文章")
-                        .text_color(palette.text_muted)
-                        .child("选择或新建一篇文章"),
+                        .w(px(280.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .id("empty-article-state")
+                                .test_support()
+                                .aria_label("选择或新建一篇文章")
+                                .text_size(px(15.0))
+                                .text_color(palette.text)
+                                .child("选择或新建一篇文章"),
+                        )
+                        .when(self.selected_folder.is_some(), |col| {
+                            col.child(div().flex().flex_col().gap(px(2.0)).children(
+                                hints.into_iter().enumerate().map(|(ix, (label, mac, other, cmd))| {
+                                    div()
+                                        .id(("empty-hint", ix))
+                                        .role(Role::Button)
+                                        .test_support()
+                                        .aria_label(label)
+                                        .cursor_pointer()
+                                        .h(px(30.0))
+                                        .px(px(8.0))
+                                        .mx(px(-8.0))
+                                        .rounded(px(ui::RADIUS))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(13.0))
+                                        .text_color(palette.text_muted)
+                                        .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            match cmd {
+                                                Some(cmd) => this.execute_command(cmd, window, cx),
+                                                None => this.open_overlay(
+                                                    OverlayMode::CommandPalette,
+                                                    window,
+                                                    cx,
+                                                ),
+                                            }
+                                        }))
+                                        .child(label)
+                                        .child(ui::kbd(if is_mac { mac } else { other }, palette))
+                                }),
+                            ))
+                        }),
                 )
                 .into_any_element();
         }
@@ -5224,19 +5400,8 @@ impl NaoiApp {
                             .child("正在编辑 Front Matter 源码"),
                     )
                     .child(
-                        div()
-                            .id("fm-toggle-card-btn")
-                            .role(Role::Button)
-                            .test_support()
+                        ui::button("fm-toggle-card-btn", "信息卡片", ButtonKind::Secondary, palette)
                             .aria_label("返回信息卡片")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_color(palette.text)
-                            .hover(|s| s.bg(palette.bg_hover))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editor.update(cx, |ed, cx| {
                                     ed.set_front_matter_visible_in_editor(false, cx);
@@ -5251,8 +5416,7 @@ impl NaoiApp {
                                     this.rebuild_extra_subscriptions(&extra, cx);
                                 }
                                 cx.notify();
-                            }))
-                            .child("信息卡片"),
+                            })),
                     ),
             )
         } else {
@@ -5315,28 +5479,21 @@ impl NaoiApp {
                     })
                     .when(!headings.is_empty(), |wrap| {
                         wrap.child(
-                            div()
-                                .id("outline-toggle-btn")
-                                .role(Role::Button)
-                                .test_support()
-                                .aria_label("大纲")
-                                .cursor_pointer()
+                            ui::toggle_button("outline-toggle-btn", "大纲", self.outline_pinned, palette)
                                 .absolute()
                                 .top(px(8.0))
-                                .left(px(10.0))
+                                .left(px(8.0))
+                                .h(px(ui::CHIP_H))
                                 .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(palette.border.alpha(0.7))
-                                .bg(palette.bg_surface.alpha(0.85))
                                 .text_size(px(11.0))
-                                .text_color(palette.text_muted)
-                                .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
+                                .when(!self.outline_pinned, |el| {
+                                    el.border_color(gpui_kit::transparent_black())
+                                        .bg(palette.bg_editor.alpha(0.9))
+                                        .text_color(palette.text_muted)
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_outline(cx);
                                 }))
-                                .child("大纲"),
                         )
                     })
                     .when_some(outline_el, |wrap, pop| wrap.child(pop)),
@@ -5348,8 +5505,14 @@ impl NaoiApp {
         let count_text = format!("{} 字", self.char_count);
         let is_draft = self.current_meta.as_ref().is_none_or(|m| m.draft);
         let draft_label = if is_draft { "草稿" } else { "已发布" };
-        let unmarked_count = self.editor.read(cx).unmarked_change_count();
+        let editor = self.editor.read(cx);
+        let unmarked_count = editor.unmarked_change_count();
         let unmarked_label = format!("未标记改动 {unmarked_count} 处");
+        let selected = editor.selection_char_count();
+        let minutes = editor.reading_minutes();
+        let reading_label = (self.article_selected && minutes > 0)
+            .then(|| format!("约 {minutes} 分钟读完"));
+        let selection_label = (selected > 0).then(|| format!("选中 {selected} 字"));
 
         div()
             .id("status-bar")
@@ -5379,6 +5542,25 @@ impl NaoiApp {
                             .aria_label(count_text.clone())
                             .child(count_text),
                     )
+                    .when_some(selection_label, |row, label| {
+                        row.child(ui::vrule(palette).h(px(12.0))).child(
+                            div()
+                                .id("status-selection-count")
+                                .test_support()
+                                .aria_label(label.clone())
+                                .text_color(palette.text)
+                                .child(label),
+                        )
+                    })
+                    .when_some(reading_label, |row, label| {
+                        row.child(ui::vrule(palette).h(px(12.0))).child(
+                            div()
+                                .id("status-reading-time")
+                                .test_support()
+                                .aria_label(label.clone())
+                                .child(label),
+                        )
+                    })
                     .when_some(self.status_notice.clone(), |row, msg| {
                         row.child(
                             div()
@@ -5611,6 +5793,24 @@ impl Render for NaoiApp {
             .on_action(cx.listener(|this, _: &actions::ToggleOutline, window, cx| {
                 this.execute_command(CommandId::ToggleOutline, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &actions::InsertMathBlock, window, cx| {
+                this.run_format(FormatCommand::MathBlock, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertFootnote, window, cx| {
+                this.run_format(FormatCommand::Footnote, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertHorizontalRule, window, cx| {
+                this.run_format(FormatCommand::HorizontalRule, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ZoomInEditor, _window, cx| {
+                this.zoom_editor(Some(1.0), cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ZoomOutEditor, _window, cx| {
+                this.zoom_editor(Some(-1.0), cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ResetEditorZoom, _window, cx| {
+                this.zoom_editor(None, cx);
+            }))
             .on_action(cx.listener(|this, _: &actions::ExportHtml, window, cx| {
                 this.execute_command(CommandId::ExportHtml, window, cx);
             }))
@@ -5833,6 +6033,18 @@ impl Render for NaoiApp {
             .when_some(settings_el, |root, modal| root.child(modal))
             .into_any_element()
     }
+}
+
+const STATUS_NOTICE_TTL: Duration = Duration::from_secs(4);
+const EDITOR_FONT_MIN_PX: f32 = 12.0;
+const EDITOR_FONT_MAX_PX: f32 = 28.0;
+
+fn editor_style_for(palette: &ResolvedPalette, focus_mode: bool, font_size: Option<f32>) -> EditorStyle {
+    let mut style = EditorStyle::from_palette(palette, focus_mode);
+    if let Some(size) = font_size {
+        style.font_size_px = size.clamp(EDITOR_FONT_MIN_PX, EDITOR_FONT_MAX_PX);
+    }
+    style
 }
 
 fn build_ui_font(theme: &NaoiTheme, palette: &ResolvedPalette) -> Font {

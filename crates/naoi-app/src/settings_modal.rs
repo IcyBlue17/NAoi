@@ -1,12 +1,13 @@
 use gpui_kit::{
     App, AppContext, BoxShadow, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Role, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    component::input::{Input, InputState},
+    component::input::InputState,
     div, point, prelude::FluentBuilder, px,
 };
 use naoi_s3::{CredentialStore, S3Credentials};
 use naoi_store::{AppSettings, ImageMode, ThemeSetting};
 use naoi_theme::ResolvedPalette;
+use crate::ui::{self, ButtonKind};
 use std::sync::Arc;
 
 pub struct SettingsDraftOutput {
@@ -613,20 +614,10 @@ impl SettingsModalState {
                             .when_some(self.error_message.clone(), |el, msg| el.child(msg)),
                     )
                     .child(
-                        div()
-                            .id("settings-save-btn")
-                            .role(Role::Button)
-                            .test_support()
-                            .aria_label("保存设置")
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .bg(palette.accent)
-                            .text_color(palette.bg_editor)
-                            .text_size(px(12.0))
-                            .on_click(on_save_btn)
-                            .child("保存设置"),
+                        ui::button("settings-save-btn", "保存设置", ButtonKind::Primary, palette)
+                            .h(px(SETTINGS_CONTROL_H))
+                            .px(px(14.0))
+                            .on_click(on_save_btn),
                     ),
             );
 
@@ -680,26 +671,19 @@ fn setting_row(
         )
 }
 
+const SETTINGS_CONTROL_H: f32 = 28.0;
+
 fn input_box(
     id: &'static str,
     aria: &'static str,
     state: &Entity<InputState>,
     palette: &ResolvedPalette,
 ) -> impl IntoElement {
-    div()
+    ui::input_box(palette)
         .w_full()
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .bg(palette.bg_editor)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            Input::new(state)
-                .id(id)
-                .aria_label(aria)
-                .appearance(false),
-        )
+        .h(px(SETTINGS_CONTROL_H))
+        .px(px(4.0))
+        .child(ui::input(state).id(id).aria_label(aria))
 }
 
 fn toggle_chip<V: gpui_kit::Render>(
@@ -710,29 +694,12 @@ fn toggle_chip<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .test_support()
-        .aria_label(label)
-        .aria_selected(active)
-        .cursor_pointer()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(if active { palette.accent } else { palette.border })
-        .bg(if active {
-            palette.selection
-        } else {
-            palette.bg_editor
-        })
-        .text_color(if active { palette.accent } else { palette.text })
-        .hover(|s| s.bg(palette.bg_hover))
+    ui::toggle_button(id, label, active, palette)
+        .h(px(SETTINGS_CONTROL_H))
+        .px(px(12.0))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_click(this, window, cx);
         }))
-        .child(label)
 }
 
 fn toggle_switch<V: gpui_kit::Render>(
@@ -743,32 +710,13 @@ fn toggle_switch<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
+    ui::toggle_button(id, if checked { "已开启" } else { "已关闭" }, checked, palette)
         .role(Role::Switch)
-        .test_support()
         .aria_label(aria)
-        .aria_selected(checked)
-        .cursor_pointer()
-        .self_start()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(if checked { palette.accent } else { palette.border })
-        .bg(if checked {
-            palette.selection
-        } else {
-            palette.bg_editor
-        })
-        .text_color(if checked {
-            palette.accent
-        } else {
-            palette.text_muted
-        })
-        .hover(|s| s.bg(palette.bg_hover))
+        .h(px(SETTINGS_CONTROL_H))
+        .px(px(12.0))
+        .when(!checked, |el| el.text_color(palette.text_muted))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_click(this, window, cx);
         }))
-        .child(if checked { "已开启" } else { "已关闭" })
 }

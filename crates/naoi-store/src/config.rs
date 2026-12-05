@@ -217,13 +217,15 @@ impl AppState {
 }
 
 /// Persistent user settings stored at `<config_dir>/naoi/settings.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme_mode: ThemeSetting,
     pub focus_mode: bool,
     pub typewriter_mode: bool,
     pub focus_paragraph_mode: bool,
+    /// Body text size in px set with zoom in and out. `None` follows the theme.
+    pub editor_font_size: Option<f32>,
     pub custom_ignore_patterns: Vec<String>,
     pub image_mode: ImageMode,
     pub local_image_dir_template: String,
@@ -260,6 +262,7 @@ impl Default for AppSettings {
             focus_mode: false,
             typewriter_mode: false,
             focus_paragraph_mode: false,
+            editor_font_size: None,
             custom_ignore_patterns: Vec::new(),
             image_mode: ImageMode::Local,
             local_image_dir_template: "./{article_stem}".to_string(),

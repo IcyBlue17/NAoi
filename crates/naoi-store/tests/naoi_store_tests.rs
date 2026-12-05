@@ -328,6 +328,7 @@ fn atomic_write_and_state_settings_persistence_round_trip() {
         focus_mode: true,
         typewriter_mode: true,
         focus_paragraph_mode: true,
+        editor_font_size: Some(18.0),
         custom_ignore_patterns: vec!["drafts/".to_string(), "*.tmp.md".to_string()],
         image_mode: ImageMode::S3,
         local_image_dir_template: "./assets/{article_stem}".to_string(),

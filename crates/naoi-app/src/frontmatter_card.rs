@@ -7,6 +7,7 @@ use gpui_kit::{
 use jiff::ZonedDateTime;
 use naoi_md::{ArticleMeta, FrontMatterEdits};
 use naoi_theme::ResolvedPalette;
+use crate::ui::{self, ButtonKind};
 
 pub type OnEditsFn<V> = Box<dyn Fn(&mut V, FrontMatterEdits, &mut Window, &mut Context<V>)>;
 pub type OnToggleSourceFn<V> = Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
@@ -178,6 +179,7 @@ impl FrontMatterCardState {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .ml(px(-10.0))
                             .text_size(px(22.0))
                             .text_color(palette.text)
                             .child(
@@ -194,54 +196,39 @@ impl FrontMatterCardState {
                             .items_center()
                             .gap(px(6.0))
                             .flex_shrink_0()
+                            .child({
+                                let on_edits_draft = on_edits.clone();
+                                ui::toggle_button(
+                                    "fm-draft-switch",
+                                    if is_draft { "草稿" } else { "已发布" },
+                                    !is_draft,
+                                    palette,
+                                )
+                                .role(Role::Switch)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let edits = FrontMatterEdits {
+                                        draft: Some(!is_draft),
+                                        ..Default::default()
+                                    };
+                                    on_edits_draft(this, edits, window, cx);
+                                }))
+                            })
+                            .child(ui::vrule(palette).mx(px(2.0)))
                             .child(
-                                div()
-                                    .id("fm-expand-toggle")
-                                    .role(Role::Button)
-                                    .test_support()
-                                    .aria_label(if self.details_expanded {
-                                        "收起详情"
-                                    } else {
-                                        "展开详情"
-                                    })
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(12.0))
-                                    .text_color(palette.text_muted)
-                                    .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                ui::button("fm-expand-toggle", if self.details_expanded { "收起" } else { "展开" }, ButtonKind::Ghost, palette).aria_label(if self.details_expanded { "收起详情" } else { "展开详情" }).on_click(cx.listener(move |this, _, window, cx| {
                                         on_toggle_details(this, window, cx);
-                                    }))
-                                    .child(if self.details_expanded { "收起" } else { "展开" }),
+                                    })),
                             )
                             .child({
                                 let on_toggle_source = on_toggle_source.clone();
-                                div()
-                                    .id("fm-toggle-source")
-                                    .role(Role::Button)
-                                    .test_support()
-                                    .aria_label("源码")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .text_size(px(12.0))
-                                    .text_color(palette.text_muted)
-                                    .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                ui::button("fm-toggle-source", "源码", ButtonKind::Ghost, palette).on_click(cx.listener(move |this, _, window, cx| {
                                         on_toggle_source(this, window, cx);
                                     }))
-                                    .child("源码")
                             }),
                     ),
             )
             // Expanded metadata rows
             .when(self.details_expanded, |col| {
-                let on_edits_draft = on_edits.clone();
                 let on_edits_today = on_edits.clone();
                 let existing_date = meta.date.clone().unwrap_or_default();
 
@@ -261,7 +248,6 @@ impl FrontMatterCardState {
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
-                                .justify_between()
                                 .gap(px(10.0))
                                 .child(
                                     div()
@@ -276,104 +262,24 @@ impl FrontMatterCardState {
                                                 .child("时间"),
                                         )
                                         .child(
-                                            div()
-                                                .w(px(180.0))
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(palette.bg_surface.alpha(0.6))
-                                                .child(
-                                                    Input::new(&self.date_input)
-                                                        .id("fm-date-input")
-                                                        .aria_label("发布日期")
-                                                        .appearance(false),
-                                                ),
+                                            ui::input_box(palette).w(px(180.0)).child(ui::input(&self.date_input).id("fm-date-input").aria_label("发布日期")),
                                         )
                                         .child(
-                                            div()
-                                                .id("fm-date-picker-btn")
-                                                .role(Role::Button)
-                                                .test_support()
-                                                .aria_label("选择日期")
-                                                .cursor_pointer()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(palette.border)
-                                                .text_color(palette.text_muted)
-                                                .hover(|s| {
-                                                    s.bg(palette.bg_hover).text_color(palette.text)
-                                                })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                            ui::button("fm-date-picker-btn", "日历", ButtonKind::Secondary, palette).aria_label("选择日期").on_click(cx.listener(move |this, _, window, cx| {
                                                     on_toggle_date_picker(this, window, cx);
-                                                }))
-                                                .child("日历"),
+                                                })),
                                         )
                                         .child(
-                                            div()
-                                                .id("fm-date-today-btn")
-                                                .role(Role::Button)
-                                                .test_support()
-                                                .aria_label("今天")
-                                                .cursor_pointer()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .text_color(palette.accent)
-                                                .hover(|s| s.bg(palette.bg_hover))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                            ui::button("fm-date-today-btn", "今天", ButtonKind::Ghost, palette).on_click(cx.listener(move |this, _, window, cx| {
                                                     let today = today_formatted_like(&existing_date);
                                                     let edits = FrontMatterEdits {
                                                         date: Some(today),
                                                         ..Default::default()
                                                     };
                                                     on_edits_today(this, edits, window, cx);
-                                                }))
-                                                .child("今天"),
+                                                })),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .id("fm-draft-switch")
-                                        .role(Role::Switch)
-                                        .test_support()
-                                        .aria_label(if is_draft { "草稿" } else { "已发布" })
-                                        .aria_selected(!is_draft)
-                                        .cursor_pointer()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(if is_draft {
-                                            palette.border
-                                        } else {
-                                            palette.accent
-                                        })
-                                        .bg(if is_draft {
-                                            palette.bg_surface.alpha(0.6)
-                                        } else {
-                                            palette.selection
-                                        })
-                                        .text_color(if is_draft {
-                                            palette.text_muted
-                                        } else {
-                                            palette.accent
-                                        })
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let edits = FrontMatterEdits {
-                                                draft: Some(!is_draft),
-                                                ..Default::default()
-                                            };
-                                            on_edits_draft(this, edits, window, cx);
-                                        }))
-                                        .child(if is_draft { "草稿" } else { "已发布" }),
-                                ),
                         )
                         // Inline calendar date picker popover
                         .when(self.date_picker_open, |d| {
@@ -415,18 +321,9 @@ impl FrontMatterCardState {
                                             .items_center()
                                             .justify_between()
                                             .child(
-                                                div()
-                                                    .id("fm-cal-prev")
-                                                    .test_support()
-                                                    .cursor_pointer()
-                                                    .px(px(6.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(3.0))
-                                                    .hover(|s| s.bg(palette.bg_hover))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                ui::button("fm-cal-prev", "上月", ButtonKind::Ghost, palette).on_click(cx.listener(move |this, _, window, cx| {
                                                         on_shift_prev(this, -1, window, cx);
-                                                    }))
-                                                    .child("上月"),
+                                                    })),
                                             )
                                             .child(
                                                 div()
@@ -434,18 +331,9 @@ impl FrontMatterCardState {
                                                     .child(format!("{year:04} 年 {month:02} 月")),
                                             )
                                             .child(
-                                                div()
-                                                    .id("fm-cal-next")
-                                                    .test_support()
-                                                    .cursor_pointer()
-                                                    .px(px(6.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(3.0))
-                                                    .hover(|s| s.bg(palette.bg_hover))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                ui::button("fm-cal-next", "下月", ButtonKind::Ghost, palette).on_click(cx.listener(move |this, _, window, cx| {
                                                         on_shift_next(this, 1, window, cx);
-                                                    }))
-                                                    .child("下月"),
+                                                    })),
                                             ),
                                     )
                                     .child(
@@ -503,6 +391,7 @@ impl FrontMatterCardState {
                                 .child(
                                     div()
                                         .w(px(36.0))
+                                        .mr(px(2.0))
                                         .text_color(palette.text_muted)
                                         .child("标签"),
                                 )
@@ -521,9 +410,10 @@ impl FrontMatterCardState {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .h(px(ui::CHIP_H))
+                                        .pl(px(7.0))
+                                        .pr(px(5.0))
+                                        .rounded(px(ui::RADIUS))
                                         .bg(palette.bg_surface)
                                         .border_1()
                                         .border_color(palette.border)
@@ -549,41 +439,16 @@ impl FrontMatterCardState {
                                                         cx,
                                                     );
                                                 }))
-                                                .child("x"),
+                                                .child("×"),
                                         )
                                 }))
                                 .child(
-                                    div()
-                                        .w(px(110.0))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(palette.bg_surface.alpha(0.5))
-                                        .child(
-                                            Input::new(&self.tag_input)
-                                                .id("fm-tag-input")
-                                                .aria_label("添加标签")
-                                                .appearance(false),
-                                        ),
+                                    ui::input_box(palette).w(px(110.0)).child(ui::input(&self.tag_input).id("fm-tag-input").aria_label("添加标签")),
                                 )
                                 .child(
-                                    div()
-                                        .id("fm-tag-add-btn")
-                                        .role(Role::Button)
-                                        .test_support()
-                                        .aria_label("添加标签按钮")
-                                        .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_color(palette.text_muted)
-                                        .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    ui::button("fm-tag-add-btn", "添加", ButtonKind::Secondary, palette).aria_label("添加标签按钮").on_click(cx.listener(move |this, _, window, cx| {
                                             on_add_tag_btn(this, String::new(), window, cx);
-                                        }))
-                                        .child("添加"),
+                                        })),
                                 )
                                 .children(tag_suggestions.into_iter().enumerate().map(|(idx, sug)| {
                                     let on_add_sug = on_add_tag.clone();
@@ -594,9 +459,11 @@ impl FrontMatterCardState {
                                         .test_support()
                                         .aria_label(format!("建议标签 {label}"))
                                         .cursor_pointer()
+                                        .h(px(ui::CHIP_H))
                                         .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(ui::RADIUS))
                                         .border_1()
                                         .border_color(palette.border.alpha(0.6))
                                         .text_color(palette.text_muted)
@@ -622,6 +489,7 @@ impl FrontMatterCardState {
                                 .child(
                                     div()
                                         .w(px(36.0))
+                                        .mr(px(2.0))
                                         .text_color(palette.text_muted)
                                         .child("分类"),
                                 )
@@ -640,9 +508,10 @@ impl FrontMatterCardState {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .h(px(ui::CHIP_H))
+                                        .pl(px(7.0))
+                                        .pr(px(5.0))
+                                        .rounded(px(ui::RADIUS))
                                         .bg(palette.bg_surface)
                                         .border_1()
                                         .border_color(palette.border)
@@ -668,41 +537,16 @@ impl FrontMatterCardState {
                                                         cx,
                                                     );
                                                 }))
-                                                .child("x"),
+                                                .child("×"),
                                         )
                                 }))
                                 .child(
-                                    div()
-                                        .w(px(110.0))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(palette.bg_surface.alpha(0.5))
-                                        .child(
-                                            Input::new(&self.category_input)
-                                                .id("fm-cat-input")
-                                                .aria_label("添加分类")
-                                                .appearance(false),
-                                        ),
+                                    ui::input_box(palette).w(px(110.0)).child(ui::input(&self.category_input).id("fm-cat-input").aria_label("添加分类")),
                                 )
                                 .child(
-                                    div()
-                                        .id("fm-cat-add-btn")
-                                        .role(Role::Button)
-                                        .test_support()
-                                        .aria_label("添加分类按钮")
-                                        .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_color(palette.text_muted)
-                                        .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    ui::button("fm-cat-add-btn", "添加", ButtonKind::Secondary, palette).aria_label("添加分类按钮").on_click(cx.listener(move |this, _, window, cx| {
                                             on_add_cat_btn(this, String::new(), window, cx);
-                                        }))
-                                        .child("添加"),
+                                        })),
                                 )
                                 .children(cat_suggestions.into_iter().enumerate().map(|(idx, sug)| {
                                     let on_add_sug = on_add_category.clone();
@@ -713,9 +557,11 @@ impl FrontMatterCardState {
                                         .test_support()
                                         .aria_label(format!("建议分类 {label}"))
                                         .cursor_pointer()
+                                        .h(px(ui::CHIP_H))
                                         .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(ui::RADIUS))
                                         .border_1()
                                         .border_color(palette.border.alpha(0.6))
                                         .text_color(palette.text_muted)
@@ -741,24 +587,9 @@ impl FrontMatterCardState {
                                     .flex_col()
                                     .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .id("fm-more-fields-toggle")
-                                            .role(Role::Button)
-                                            .test_support()
-                                            .aria_label("更多字段")
-                                            .cursor_pointer()
-                                            .self_start()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .text_color(palette.text_muted)
-                                            .hover(|s| {
-                                                s.bg(palette.bg_hover).text_color(palette.text)
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        ui::button("fm-more-fields-toggle", label, ButtonKind::Ghost, palette).aria_label("更多字段").on_click(cx.listener(move |this, _, window, cx| {
                                                 on_toggle_extra(this, window, cx);
-                                            }))
-                                            .child(label),
+                                            })),
                                     )
                                     .when(self.extra_expanded, |list| {
                                         list.children(self.extra_inputs.iter().enumerate().map(
@@ -777,20 +608,7 @@ impl FrontMatterCardState {
                                                             .child(key.clone()),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.bg_surface.alpha(0.5))
-                                                            .child(
-                                                                Input::new(state)
-                                                                    .id(("fm-extra-input", idx))
-                                                                    .aria_label(SharedString::from(
-                                                                        key.clone(),
-                                                                    ))
-                                                                    .appearance(false),
-                                                            ),
+                                                        ui::input_box(palette).flex_1().child(ui::input(state).id(("fm-extra-input", idx)).aria_label(SharedString::from(key.clone()))),
                                                     )
                                             },
                                         ))

@@ -3,7 +3,7 @@
 use gpui_kit::{
     App, AppContext, BoxShadow, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    component::input::{Input, InputState},
+    component::input::InputState,
     div, point, prelude::FluentBuilder, px,
 };
 use naoi_store::RecentLocation;
@@ -133,18 +133,11 @@ impl ConnectDialogState {
                         .child(label),
                 )
                 .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .border_1()
-                        .border_color(palette.border)
-                        .rounded(px(4.0))
-                        .child(
-                            Input::new(input)
-                                .id(id)
-                                .aria_label(SharedString::from(label))
-                                .appearance(false),
-                        ),
+                    crate::ui::input_box(palette).h(px(28.0)).px(px(4.0)).child(
+                        crate::ui::input(input)
+                            .id(id)
+                            .aria_label(SharedString::from(label)),
+                    ),
                 )
         };
 

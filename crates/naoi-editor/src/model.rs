@@ -765,6 +765,22 @@ impl EditorModel {
         changed
     }
 
+    /// Applies one command edit as a single undo step and sets the selection it asks for.
+    pub(crate) fn apply_text_edit(&mut self, edit: &crate::commands::TextEdit) -> bool {
+        self.unmark_text();
+        let changed = self.apply_tracked_edit(edit.range.clone(), &edit.text, false);
+        let anchor = self.clip_byte(edit.anchor);
+        let head = self.clip_byte(edit.head);
+        self.anchor = anchor;
+        self.head = head;
+        self.coalesce_broken = true;
+        if changed && let Some(last) = self.undo_stack.last_mut() {
+            last.anchor_after = anchor;
+            last.head_after = head;
+        }
+        changed
+    }
+
     pub(crate) fn apply_batch_replace(&mut self, mut replacements: Vec<(Range<usize>, String)>) -> usize {
         self.unmark_text();
         if replacements.is_empty() {

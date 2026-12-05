@@ -7,6 +7,7 @@ pub mod overlay;
 pub mod remote_dialog;
 pub mod remote_passwords;
 pub mod settings_modal;
+pub mod ui;
 pub mod workspace;
 
 use anyhow::{Context, bail};
@@ -2001,15 +2002,56 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn format_commands_status_bar_and_zoom(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::write(
+            root.join("2026-12-04-fmt.md"),
+            "---\ntitle: Fmt\n---\n\nhello world\n",
+        )
+        .unwrap();
+
+        let (handle, app, _tmp) = open_naoi_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |this, cx| {
+                this.open_folder(root.to_path_buf(), Some(window), cx);
+                this.open_article("2026-12-04-fmt.md", Some(window), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("status-reading-time").label(), Some("约 1 分钟读完"));
+            assert!(window.try_find("status-selection-count").is_none());
+
+            let editor = app.read(cx).editor().clone();
+            let body = editor.read(cx).body_start();
+            editor.update(cx, |ed, cx| {
+                ed.set_caret_byte(body + 1, cx);
+            });
+            app.update(cx, |this, cx| {
+                this.run_format(naoi_editor::FormatCommand::Heading(2), window, cx);
+            });
+            assert!(editor.read(cx).text().ends_with("\n## hello world\n"));
+
+            app.update(cx, |this, cx| this.zoom_editor(Some(1.0), cx));
+            let base = app.read(cx).palette().editor_font_size_px;
+            assert_eq!(app.read(cx).editor_font_size(), base + 1.0);
+            assert_eq!(editor.read(cx).style().font_size_px, base + 1.0);
+            app.update(cx, |this, cx| this.zoom_editor(None, cx));
+            assert_eq!(app.read(cx).editor_font_size(), base);
+            assert_eq!(app.read(cx).settings().editor_font_size, None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn menu_structure_and_copy(cx: &mut TestAppContext) {
         let (handle, _app, _tmp) = open_naoi_window(cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let menus = cx.get_menus().expect("menus are stored");
-            let mut expected = vec!["文件", "编辑", "搜索", "视图", "版本", "帮助"];
+            let mut expected = vec!["文件", "编辑", "格式", "搜索", "视图", "版本", "帮助"];
             if cfg!(target_os = "macos") {
                 expected.insert(0, "NAoi");
-                expected.insert(6, "窗口");
+                expected.insert(7, "窗口");
             }
             assert_eq!(menu_names(&menus), expected);
 
@@ -2025,7 +2067,18 @@ mod tests {
 
             assert_eq!(
                 item_names(&find_menu(&menus, "编辑")),
-                ["撤销", "重做", "-", "剪切", "复制", "粘贴", "全选", "-", "查找替换"]
+                [
+                    "撤销", "重做", "-", "剪切", "复制", "粘贴", "全选", "-", "选中当前行",
+                    "上移一行", "下移一行", "向下复制一行", "-", "查找替换",
+                ]
+            );
+            assert_eq!(
+                item_names(&find_menu(&menus, "格式")),
+                [
+                    "粗体", "斜体", "删除线", "行内代码", "链接", "-", "> 标题", "引用",
+                    "无序列表", "有序列表", "任务列表", "增加缩进", "减少缩进", "-", "代码块",
+                    "表格", "公式块", "脚注", "分割线",
+                ]
             );
             assert_eq!(
                 item_names(&find_menu(&menus, "搜索")),
@@ -2035,7 +2088,8 @@ mod tests {
                 item_names(&find_menu(&menus, "视图")),
                 [
                     "专注状态", "左侧栏", "右侧栏", "版本面板", "图床面板", "-", "整篇源码模式",
-                    "段落聚焦", "打字机模式", "大纲", "-", "切换日间与夜间主题",
+                    "段落聚焦", "打字机模式", "大纲", "-", "放大字号", "缩小字号", "恢复默认字号",
+                    "-", "切换日间与夜间主题",
                 ]
             );
             assert_eq!(item_names(&find_menu(&menus, "版本")), ["标记版本", "提交到 git…"]);

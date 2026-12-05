@@ -5,6 +5,7 @@ use gpui_kit::{
     div, point, prelude::FluentBuilder, px,
 };
 use naoi_store::{ArticleEntry, ArticleQuery, DraftFilter, filter_articles};
+use naoi_editor::FormatCommand;
 use naoi_theme::ResolvedPalette;
 
 pub const CMD_TOGGLE_FOCUS_MODE: &str = "切换专注状态";
@@ -32,6 +33,7 @@ pub const PLACEHOLDER_COMMAND_PALETTE: &str = "输入命令";
 pub const PLACEHOLDER_ARTICLE_SEARCH: &str = "搜索文章";
 pub const EMPTY_FOLDER_TEXT: &str = "尚未打开文件夹";
 pub const EMPTY_SEARCH_MATCH_TEXT: &str = "未找到匹配文章";
+pub const EMPTY_COMMAND_MATCH_TEXT: &str = "没有匹配的命令";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
@@ -61,6 +63,12 @@ pub enum CommandId {
     CommitToGit,
     ConnectRemote,
     DisconnectRemote,
+    Format(FormatCommand),
+    RevealArticle,
+    CopyArticlePath,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +211,174 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         id: CommandId::DisconnectRemote,
         label: CMD_DISCONNECT_REMOTE,
         keywords: "remote ssh disconnect 远程 断开 连接",
+        shortcut_mac: "",
+        shortcut_other: "",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Bold),
+        label: "粗体",
+        keywords: "bold strong 粗体 加粗 格式",
+        shortcut_mac: "Cmd+Shift+B",
+        shortcut_other: "Ctrl+Shift+B",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Italic),
+        label: "斜体",
+        keywords: "italic em 斜体 格式",
+        shortcut_mac: "Cmd+I",
+        shortcut_other: "Ctrl+I",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Strikethrough),
+        label: "删除线",
+        keywords: "strikethrough del 删除线 格式",
+        shortcut_mac: "Cmd+Shift+X",
+        shortcut_other: "Ctrl+Shift+X",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::InlineCode),
+        label: "行内代码",
+        keywords: "inline code 行内 代码 格式",
+        shortcut_mac: "Cmd+E",
+        shortcut_other: "Ctrl+E",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Link),
+        label: "插入链接",
+        keywords: "link url 链接 插入",
+        shortcut_mac: "Cmd+K",
+        shortcut_other: "Ctrl+K",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Heading(0)),
+        label: "设为正文",
+        keywords: "paragraph body 正文 段落 标题",
+        shortcut_mac: "Cmd+0",
+        shortcut_other: "Ctrl+0",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Heading(1)),
+        label: "设为一级标题",
+        keywords: "heading title h1 一级 标题",
+        shortcut_mac: "Cmd+1",
+        shortcut_other: "Ctrl+1",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Heading(2)),
+        label: "设为二级标题",
+        keywords: "heading title h2 二级 标题",
+        shortcut_mac: "Cmd+2",
+        shortcut_other: "Ctrl+2",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Heading(3)),
+        label: "设为三级标题",
+        keywords: "heading title h3 三级 标题",
+        shortcut_mac: "Cmd+3",
+        shortcut_other: "Ctrl+3",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Heading(4)),
+        label: "设为四级标题",
+        keywords: "heading title h4 四级 标题",
+        shortcut_mac: "Cmd+4",
+        shortcut_other: "Ctrl+4",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Quote),
+        label: "引用",
+        keywords: "quote blockquote 引用",
+        shortcut_mac: "Cmd+Alt+Q",
+        shortcut_other: "Ctrl+Alt+Q",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::BulletList),
+        label: "无序列表",
+        keywords: "bullet list ul 无序 列表",
+        shortcut_mac: "Cmd+Alt+U",
+        shortcut_other: "Ctrl+Alt+U",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::OrderedList),
+        label: "有序列表",
+        keywords: "ordered list ol 有序 列表 编号",
+        shortcut_mac: "Cmd+Alt+O",
+        shortcut_other: "Ctrl+Alt+O",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::TaskList),
+        label: "任务列表",
+        keywords: "task todo checkbox 任务 待办 列表",
+        shortcut_mac: "Cmd+Alt+X",
+        shortcut_other: "Ctrl+Alt+X",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::CodeBlock),
+        label: "插入代码块",
+        keywords: "code block fence 代码块 插入",
+        shortcut_mac: "Cmd+Alt+C",
+        shortcut_other: "Ctrl+Alt+C",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Table),
+        label: "插入表格",
+        keywords: "table 表格 插入",
+        shortcut_mac: "Cmd+Alt+T",
+        shortcut_other: "Ctrl+Alt+T",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::MathBlock),
+        label: "插入公式块",
+        keywords: "math latex formula 公式 数学 插入",
+        shortcut_mac: "Cmd+Alt+M",
+        shortcut_other: "Ctrl+Alt+M",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::Footnote),
+        label: "插入脚注",
+        keywords: "footnote 脚注 注释 插入",
+        shortcut_mac: "Cmd+Alt+F",
+        shortcut_other: "Ctrl+Alt+F",
+    },
+    CommandDescriptor {
+        id: CommandId::Format(FormatCommand::HorizontalRule),
+        label: "插入分割线",
+        keywords: "horizontal rule hr divider 分割线 分隔线 插入",
+        shortcut_mac: "Cmd+Alt+-",
+        shortcut_other: "Ctrl+Alt+-",
+    },
+    CommandDescriptor {
+        id: CommandId::ZoomIn,
+        label: "放大正文字号",
+        keywords: "zoom in font size bigger 放大 字号 字体",
+        shortcut_mac: "Cmd+=",
+        shortcut_other: "Ctrl+=",
+    },
+    CommandDescriptor {
+        id: CommandId::ZoomOut,
+        label: "缩小正文字号",
+        keywords: "zoom out font size smaller 缩小 字号 字体",
+        shortcut_mac: "Cmd+-",
+        shortcut_other: "Ctrl+-",
+    },
+    CommandDescriptor {
+        id: CommandId::ZoomReset,
+        label: "恢复默认字号",
+        keywords: "zoom reset font size default 默认 字号 字体",
+        shortcut_mac: "Cmd+Alt+0",
+        shortcut_other: "Ctrl+Alt+0",
+    },
+    CommandDescriptor {
+        id: CommandId::RevealArticle,
+        label: "在文件管理器中显示",
+        keywords: "reveal finder explorer folder 访达 文件管理器 显示 打开位置",
+        shortcut_mac: "",
+        shortcut_other: "",
+    },
+    CommandDescriptor {
+        id: CommandId::CopyArticlePath,
+        label: "复制文章路径",
+        keywords: "copy path file 复制 路径 文件",
         shortcut_mac: "",
         shortcut_other: "",
     },
@@ -402,6 +578,18 @@ impl OverlayState {
             )
             .map(|this| match mode {
                 OverlayMode::CommandPalette => {
+                    if self.filtered_commands.is_empty() {
+                        return this.child(
+                            div()
+                                .id("command-palette-no-match")
+                                .test_support()
+                                .aria_label(EMPTY_COMMAND_MATCH_TEXT)
+                                .px(px(12.0))
+                                .py(px(18.0))
+                                .text_color(palette.text_muted)
+                                .child(EMPTY_COMMAND_MATCH_TEXT),
+                        );
+                    }
                     let on_execute = std::rc::Rc::new(on_execute);
                     this.child(
                         div()
@@ -442,12 +630,7 @@ impl OverlayState {
                                         }))
                                         .child(cmd.label)
                                         .when(!shortcut.is_empty(), |row| {
-                                            row.child(
-                                                div()
-                                                    .text_color(palette.text_muted)
-                                                    .text_size(px(12.0))
-                                                    .child(shortcut),
-                                            )
+                                            row.child(crate::ui::kbd(shortcut, palette))
                                         })
                                 },
                             )),

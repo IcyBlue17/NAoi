@@ -119,7 +119,42 @@ pub fn build_menus(state: &MenuState) -> Vec<Menu> {
         MenuItem::os_action("粘贴", editor_actions::Paste, OsAction::Paste),
         MenuItem::os_action("全选", editor_actions::SelectAll, OsAction::SelectAll),
         MenuItem::separator(),
+        MenuItem::action("选中当前行", editor_actions::SelectLine),
+        MenuItem::action("上移一行", editor_actions::MoveLineUp),
+        MenuItem::action("下移一行", editor_actions::MoveLineDown),
+        MenuItem::action("向下复制一行", editor_actions::DuplicateLine),
+        MenuItem::separator(),
         MenuItem::action("查找替换", actions::OpenFindReplace),
+    ]));
+
+    menus.push(Menu::new("格式").items([
+        MenuItem::action("粗体", editor_actions::ToggleBold),
+        MenuItem::action("斜体", editor_actions::ToggleItalic),
+        MenuItem::action("删除线", editor_actions::ToggleStrikethrough),
+        MenuItem::action("行内代码", editor_actions::ToggleInlineCode),
+        MenuItem::action("链接", editor_actions::InsertLink),
+        MenuItem::separator(),
+        MenuItem::submenu(Menu::new("标题").items([
+            MenuItem::action("正文", editor_actions::SetParagraph),
+            MenuItem::action("一级标题", editor_actions::SetHeading1),
+            MenuItem::action("二级标题", editor_actions::SetHeading2),
+            MenuItem::action("三级标题", editor_actions::SetHeading3),
+            MenuItem::action("四级标题", editor_actions::SetHeading4),
+            MenuItem::action("五级标题", editor_actions::SetHeading5),
+            MenuItem::action("六级标题", editor_actions::SetHeading6),
+        ])),
+        MenuItem::action("引用", editor_actions::ToggleQuote),
+        MenuItem::action("无序列表", editor_actions::ToggleBulletList),
+        MenuItem::action("有序列表", editor_actions::ToggleOrderedList),
+        MenuItem::action("任务列表", editor_actions::ToggleTaskList),
+        MenuItem::action("增加缩进", editor_actions::Indent),
+        MenuItem::action("减少缩进", editor_actions::Outdent),
+        MenuItem::separator(),
+        MenuItem::action("代码块", editor_actions::InsertCodeBlock),
+        MenuItem::action("表格", editor_actions::InsertTable),
+        MenuItem::action("公式块", actions::InsertMathBlock),
+        MenuItem::action("脚注", actions::InsertFootnote),
+        MenuItem::action("分割线", actions::InsertHorizontalRule),
     ]));
 
     menus.push(Menu::new("搜索").items([
@@ -140,6 +175,10 @@ pub fn build_menus(state: &MenuState) -> Vec<Menu> {
         checked("段落聚焦", actions::ToggleParagraphFocus, state.paragraph_focus),
         checked("打字机模式", actions::ToggleTypewriterMode, state.typewriter_mode),
         checked("大纲", actions::ToggleOutline, state.outline_visible),
+        MenuItem::separator(),
+        MenuItem::action("放大字号", actions::ZoomInEditor),
+        MenuItem::action("缩小字号", actions::ZoomOutEditor),
+        MenuItem::action("恢复默认字号", actions::ResetEditorZoom),
         MenuItem::separator(),
         MenuItem::action("切换日间与夜间主题", actions::ToggleTheme),
     ]));

@@ -1,3 +1,4 @@
+pub mod commands;
 mod highlight;
 mod layout;
 mod live;
@@ -16,6 +17,7 @@ use gpui_kit::{
 use layout::{EditorLayout, LayoutParams, PaintParams};
 use math::MathRenderCache;
 use model::EditorModel;
+pub use commands::FormatCommand;
 use naoi_md::{
     DiffChangeKind, FrontMatterSpan, GutterHunk, InlineDiffKind, ParagraphDiff, ParsedDocument,
 };
@@ -72,6 +74,31 @@ pub mod actions {
             Redo,
             ToggleSourceMode,
             ExitVersionDiff,
+            InsertLineBreak,
+            ToggleBold,
+            ToggleItalic,
+            ToggleStrikethrough,
+            ToggleInlineCode,
+            InsertLink,
+            SetParagraph,
+            SetHeading1,
+            SetHeading2,
+            SetHeading3,
+            SetHeading4,
+            SetHeading5,
+            SetHeading6,
+            ToggleQuote,
+            ToggleBulletList,
+            ToggleOrderedList,
+            ToggleTaskList,
+            InsertCodeBlock,
+            InsertTable,
+            Indent,
+            Outdent,
+            MoveLineUp,
+            MoveLineDown,
+            DuplicateLine,
+            SelectLine,
         ]
     );
 }
@@ -252,6 +279,7 @@ pub struct NaoiEditor {
     last_bounds: Option<Bounds<Pixels>>,
     pending_scroll_byte: Option<usize>,
     pending_scroll_center: bool,
+    reading_minutes: usize,
 }
 
 impl NaoiEditor {
@@ -287,7 +315,73 @@ impl NaoiEditor {
             last_bounds: None,
             pending_scroll_byte: None,
             pending_scroll_center: false,
+            reading_minutes: 0,
         }
+    }
+
+    /// Runs a formatting command on the current selection as one undo step.
+    pub fn apply_format(&mut self, cmd: FormatCommand, cx: &mut Context<Self>) -> bool {
+        if self.version_diff.is_some() {
+            return false;
+        }
+        let min_byte = self.editable_start_byte();
+        self.model.clamp_selection_min(min_byte);
+        let text = self.model.text();
+        let Some(edit) = commands::apply_format(&text, self.model.selected_range(), cmd) else {
+            return false;
+        };
+        if edit.range.start < min_byte {
+            return false;
+        }
+        let changed = self.model.apply_text_edit(&edit);
+        self.after_programmatic_edit(changed, cx);
+        changed
+    }
+
+    fn run_format(&mut self, cmd: FormatCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if self.apply_format(cmd, cx) {
+            window.notify_text_input_changed(&self.focus_handle);
+        }
+    }
+
+    fn run_line_edit(
+        &mut self,
+        f: impl FnOnce(&str, Range<usize>, usize) -> Option<commands::TextEdit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.version_diff.is_some() {
+            return;
+        }
+        let min_byte = self.editable_start_byte();
+        self.model.clamp_selection_min(min_byte);
+        let text = self.model.text();
+        let Some(edit) = f(&text, self.model.selected_range(), min_byte) else {
+            return;
+        };
+        if edit.range.start < min_byte {
+            return;
+        }
+        let changed = self.model.apply_text_edit(&edit);
+        self.after_text_edit(changed, window, cx);
+    }
+
+    /// Visible characters in the current selection, counted like [`Self::char_count`].
+    pub fn selection_char_count(&self) -> usize {
+        let sel = self.model.selected_range();
+        if sel.is_empty() {
+            return 0;
+        }
+        self.model
+            .selected_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
+    }
+
+    /// Estimated minutes to read the body, without front matter.
+    pub fn reading_minutes(&self) -> usize {
+        self.reading_minutes
     }
 
     /// Builder helper to initialize the editor with starting text.
@@ -951,7 +1045,33 @@ impl NaoiEditor {
             bind_key("delete", actions::Delete, &predicate, cx),
             bind_key("shift-delete", actions::Delete, &predicate, cx),
             bind_key("enter", actions::InsertNewline, &predicate, cx),
-            bind_key("shift-enter", actions::InsertNewline, &predicate, cx),
+            bind_key("shift-enter", actions::InsertLineBreak, &predicate, cx),
+            bind_key("secondary-shift-b", actions::ToggleBold, &predicate, cx),
+            bind_key("secondary-i", actions::ToggleItalic, &predicate, cx),
+            bind_key("secondary-shift-x", actions::ToggleStrikethrough, &predicate, cx),
+            bind_key("secondary-e", actions::ToggleInlineCode, &predicate, cx),
+            bind_key("secondary-k", actions::InsertLink, &predicate, cx),
+            bind_key("secondary-0", actions::SetParagraph, &predicate, cx),
+            bind_key("secondary-1", actions::SetHeading1, &predicate, cx),
+            bind_key("secondary-2", actions::SetHeading2, &predicate, cx),
+            bind_key("secondary-3", actions::SetHeading3, &predicate, cx),
+            bind_key("secondary-4", actions::SetHeading4, &predicate, cx),
+            bind_key("secondary-5", actions::SetHeading5, &predicate, cx),
+            bind_key("secondary-6", actions::SetHeading6, &predicate, cx),
+            bind_key("secondary-alt-q", actions::ToggleQuote, &predicate, cx),
+            bind_key("secondary-alt-u", actions::ToggleBulletList, &predicate, cx),
+            bind_key("secondary-alt-o", actions::ToggleOrderedList, &predicate, cx),
+            bind_key("secondary-alt-x", actions::ToggleTaskList, &predicate, cx),
+            bind_key("secondary-alt-c", actions::InsertCodeBlock, &predicate, cx),
+            bind_key("secondary-alt-t", actions::InsertTable, &predicate, cx),
+            bind_key("tab", actions::Indent, &predicate, cx),
+            bind_key("shift-tab", actions::Outdent, &predicate, cx),
+            bind_key("secondary-]", actions::Indent, &predicate, cx),
+            bind_key("secondary-[", actions::Outdent, &predicate, cx),
+            bind_key("alt-up", actions::MoveLineUp, &predicate, cx),
+            bind_key("alt-down", actions::MoveLineDown, &predicate, cx),
+            bind_key("alt-shift-down", actions::DuplicateLine, &predicate, cx),
+            bind_key("secondary-l", actions::SelectLine, &predicate, cx),
             bind_key("secondary-a", actions::SelectAll, &predicate, cx),
             bind_key("secondary-c", actions::Copy, &predicate, cx),
             bind_key("secondary-x", actions::Cut, &predicate, cx),
@@ -1013,6 +1133,7 @@ impl NaoiEditor {
         self.front_matter = naoi_md::split_front_matter(&text);
         let body_start = self.front_matter.as_ref().map_or(0, |fm| fm.body_start);
         self.parsed = naoi_md::parse_body_with_offset(&text, body_start);
+        self.reading_minutes = commands::reading_minutes(&text[body_start.min(text.len())..]);
         self.recompute_gutter_diff_with_text(&text);
         self.recompute_find_matches_with_text(&text);
     }
@@ -1303,6 +1424,14 @@ impl NaoiEditor {
         }
 
         if !handled_image && let Some(text) = item.text() {
+            // A URL pasted over selected text turns the selection into a link.
+            if let Some(edit) =
+                commands::paste_url_as_link(&self.model.text(), self.model.selected_range(), &text)
+            {
+                let changed = self.model.apply_text_edit(&edit);
+                self.after_text_edit(changed, window, cx);
+                return;
+            }
             let changed = self.model.paste(&text);
             self.after_text_edit(changed, window, cx);
         }
@@ -1729,6 +1858,17 @@ impl EntityInputHandler for NaoiEditor {
         let min_byte = self.editable_start_byte();
         if range.is_none() {
             self.model.clamp_selection_min(min_byte);
+            let sel = self.model.selected_range();
+            if !sel.is_empty()
+                && !self.model.has_ime_preedit()
+                && let Some((open, close)) = commands::wrap_pair_for(text)
+                && let Some(edit) =
+                    commands::wrap_selection(&self.model.text(), sel, open, close)
+            {
+                let changed = self.model.apply_text_edit(&edit);
+                self.after_text_edit(changed, window, cx);
+                return;
+            }
         }
         let changed = self.model.replace_text_in_range(range, text, true);
         self.after_text_edit(changed, window, cx);
@@ -2131,8 +2271,96 @@ impl Render for NaoiEditor {
             .on_action(cx.listener(|this, _: &actions::InsertNewline, window, cx| {
                 let min_byte = this.editable_start_byte();
                 this.model.clamp_selection_min(min_byte);
+                let text = this.model.text();
+                let changed = match commands::smart_newline(&text, this.model.selected_range()) {
+                    Some(edit) => this.model.apply_text_edit(&edit),
+                    _ => this.model.insert_newline(),
+                };
+                this.after_text_edit(changed, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertLineBreak, window, cx| {
+                let min_byte = this.editable_start_byte();
+                this.model.clamp_selection_min(min_byte);
                 let changed = this.model.insert_newline();
                 this.after_text_edit(changed, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleBold, window, cx| {
+                this.run_format(FormatCommand::Bold, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleItalic, window, cx| {
+                this.run_format(FormatCommand::Italic, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleStrikethrough, window, cx| {
+                this.run_format(FormatCommand::Strikethrough, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleInlineCode, window, cx| {
+                this.run_format(FormatCommand::InlineCode, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertLink, window, cx| {
+                this.run_format(FormatCommand::Link, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetParagraph, window, cx| {
+                this.run_format(FormatCommand::Heading(0), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading1, window, cx| {
+                this.run_format(FormatCommand::Heading(1), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading2, window, cx| {
+                this.run_format(FormatCommand::Heading(2), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading3, window, cx| {
+                this.run_format(FormatCommand::Heading(3), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading4, window, cx| {
+                this.run_format(FormatCommand::Heading(4), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading5, window, cx| {
+                this.run_format(FormatCommand::Heading(5), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SetHeading6, window, cx| {
+                this.run_format(FormatCommand::Heading(6), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleQuote, window, cx| {
+                this.run_format(FormatCommand::Quote, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleBulletList, window, cx| {
+                this.run_format(FormatCommand::BulletList, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleOrderedList, window, cx| {
+                this.run_format(FormatCommand::OrderedList, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleTaskList, window, cx| {
+                this.run_format(FormatCommand::TaskList, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertCodeBlock, window, cx| {
+                this.run_format(FormatCommand::CodeBlock, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::InsertTable, window, cx| {
+                this.run_format(FormatCommand::Table, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Indent, window, cx| {
+                this.run_line_edit(|text, sel, _| commands::indent(text, sel), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Outdent, window, cx| {
+                this.run_line_edit(|text, sel, _| commands::outdent(text, sel), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveLineUp, window, cx| {
+                this.run_line_edit(|text, sel, min| commands::move_lines(text, sel, true, min), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveLineDown, window, cx| {
+                this.run_line_edit(|text, sel, min| commands::move_lines(text, sel, false, min), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::DuplicateLine, window, cx| {
+                this.run_line_edit(|text, sel, _| commands::duplicate_lines(text, sel), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::SelectLine, window, cx| {
+                let text = this.model.text();
+                let span = commands::line_span(&text, this.model.selected_range());
+                let end = if span.end < text.len() { span.end + 1 } else { span.end };
+                let min_byte = this.editable_start_byte();
+                this.model.set_caret_byte_clamped(span.start, false, min_byte);
+                this.model.set_caret_byte_clamped(end, true, min_byte);
+                this.after_selection_move(window, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::Copy, _window, cx| {
                 let selected = this.model.selected_text();
@@ -2650,6 +2878,56 @@ mod tests {
             })
             .collect();
         assert_eq!(source_toggles, vec![true, false]);
+    }
+
+    #[gpui_kit::test]
+    fn formatting_shortcuts_lists_and_line_moves(cx: &mut TestAppContext) {
+        let (handle, editor, _events) = mount_editor(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            // Enter continues a list and an empty item ends it.
+            window.input("- one", cx);
+            window.press("enter", cx);
+            window.input("two", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two");
+            window.press("enter", cx);
+            window.press("enter", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n");
+            // Shift-Enter is a plain newline.
+            window.input("1. a", cx);
+            window.press("shift-enter", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n1. a\n");
+            window.press("secondary-z", cx);
+
+            // Bold wraps the selection, undo restores it in one step.
+            window.press("shift-left", cx);
+            window.press("secondary-shift-b", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n1. **a**");
+            assert_eq!(editor.read(cx).selection_char_count(), 1);
+            window.press("secondary-z", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n1. a");
+
+            // Typing a bracket around a selection wraps it. Undo kept "a" selected.
+            window.input("[", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n1. [a]");
+            window.press("secondary-z", cx);
+
+            // Headings and line moves.
+            window.press("secondary-2", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n- two\n## 1. a");
+            window.press("secondary-0", cx);
+            window.press("alt-up", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n1. a\n- two");
+            window.press("alt-shift-down", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n1. a\n1. a\n- two");
+
+            // Tab indents a list item.
+            window.press("down", cx);
+            window.press("tab", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n1. a\n1. a\n  - two");
+            window.press("shift-tab", cx);
+            assert_eq!(editor.read(cx).text(), "- one\n1. a\n1. a\n- two");
+        })
+        .unwrap();
     }
 
     // -------------------------------------------------------------------------

@@ -300,6 +300,25 @@ YAML         TOML           JSON
 | 标记版本 | `Cmd+S`（`secondary-s`） |
 | 查找替换 | `Cmd+F`（`secondary-f`） |
 | 打开设置 | `Cmd+,`（`secondary-,`） |
+| 粗体、斜体、删除线、行内代码 | `Cmd+Shift+B`、`Cmd+I`、`Cmd+Shift+X`、`Cmd+E` |
+| 插入链接 | `Cmd+K`（选中网址时变成链接目标；网址粘贴到选中文字上直接生成链接） |
+| 正文、一到六级标题 | `Cmd+0`、`Cmd+1` 到 `Cmd+6` |
+| 引用、无序、有序、任务列表 | `Cmd+Alt+Q`、`Cmd+Alt+U`、`Cmd+Alt+O`、`Cmd+Alt+X` |
+| 代码块、表格、公式块、脚注、分割线 | `Cmd+Alt+C`、`Cmd+Alt+T`、`Cmd+Alt+M`、`Cmd+Alt+F`、`Cmd+Alt+-` |
+| 缩进、取消缩进 | `Tab`、`Shift+Tab`（也可 `Cmd+]`、`Cmd+[`） |
+| 上移、下移、向下复制当前行 | `Alt+Up`、`Alt+Down`、`Alt+Shift+Down` |
+| 选中当前行 | `Cmd+L` |
+| 放大、缩小、恢复正文字号 | `Cmd+=`、`Cmd+-`、`Cmd+Alt+0` |
+
+Cmd+B 仍用于切换左侧栏，所以粗体用 `Cmd+Shift+B`。
+
+编辑行为：
+
+- 回车会延续列表、任务列表和引用，空项上回车结束列表（嵌套空项先退一级）；代码块里回车保留缩进。`Shift+Enter` 只换行。
+- 选中文字后输入 `*` `_` `` ` `` `~` `(` `[` `"` `$` 以及 `“` `（` `【` `《` `「`，会把选中内容包起来。
+- 所有格式命令都是一次撤销。实现在 `crates/naoi-editor/src/commands.rs`，只操作源码文本。
+
+界面尺寸统一在 `crates/naoi-app/src/ui.rs`：侧栏第一行 36px、第二行 32px，按钮与输入框 24px，标签页与标签 22px。新加控件请用这里的 `button`、`tab`、`input_box`、`input`。
 
 Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）。
 

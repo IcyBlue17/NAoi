@@ -1,8 +1,11 @@
+use crate::ui::{self, ButtonKind};
 use gpui_kit::{
     BoxShadow, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Role, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    component::input::{Input, InputState},
-    div, point, prelude::FluentBuilder, px, relative,
+    component::input::InputState,
+    div, point,
+    prelude::FluentBuilder,
+    px, relative,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -188,11 +191,13 @@ pub fn render_find_replace_bar<V: gpui_kit::Render>(
         format!("{cur}/{}", find_state.matches.len())
     };
 
+    let row = || div().flex().flex_row().items_center().gap(px(6.0));
     div()
         .id("find-replace-bar")
         .test_support()
         .key_context("NaoiFindBar")
         .w_full()
+        .flex_shrink_0()
         .px(px(14.0))
         .py(px(8.0))
         .bg(palette.bg_surface)
@@ -201,28 +206,17 @@ pub fn render_find_replace_bar<V: gpui_kit::Render>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .text_size(px(12.0))
+        .text_size(px(ui::CONTROL_TEXT))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
+            row()
                 .child(
-                    div()
-                        .w(px(190.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(palette.bg_editor)
-                        .border_1()
-                        .border_color(palette.border)
+                    ui::input_box(palette)
+                        .w(px(240.0))
+                        .min_w(px(120.0))
                         .child(
-                            Input::new(find_query_input)
+                            ui::input(find_query_input)
                                 .id("find-query-input")
-                                .aria_label("查找")
-                                .appearance(false),
+                                .aria_label("查找"),
                         ),
                 )
                 .child(
@@ -230,69 +224,41 @@ pub fn render_find_replace_bar<V: gpui_kit::Render>(
                         .id("find-match-count")
                         .test_support()
                         .aria_label(match_label.clone())
-                        .px(px(4.0))
+                        .flex_shrink_0()
+                        .min_w(px(56.0))
                         .text_color(palette.text_muted)
                         .child(match_label),
                 )
                 .child(small_btn("find-prev-btn", "上一个", palette, on_prev, cx))
                 .child(small_btn("find-next-btn", "下一个", palette, on_next, cx))
                 .child(
-                    div()
-                        .id("find-case-btn")
-                        .role(Role::Button)
-                        .test_support()
-                        .aria_label("区分大小写")
-                        .aria_selected(find_state.case_sensitive)
-                        .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(if find_state.case_sensitive {
-                            palette.accent
-                        } else {
-                            palette.border
-                        })
-                        .bg(if find_state.case_sensitive {
-                            palette.selection
-                        } else {
-                            palette.bg_editor
-                        })
-                        .text_color(if find_state.case_sensitive {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        })
+                    ui::toggle_button("find-case-btn", "区分大小写", find_state.case_sensitive, palette)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_toggle_case(this, window, cx);
-                        }))
-                        .child("区分大小写"),
+                        })),
                 )
-                .child(small_btn("find-close-btn", "关闭", palette, on_close, cx)),
+                .child(div().flex_1())
+                .child(
+                    ui::button("find-close-btn", "关闭", ButtonKind::Ghost, palette).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            on_close(this, window, cx);
+                        }),
+                    ),
+                ),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
+            row()
                 .child(
-                    div()
-                        .w(px(190.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(palette.bg_editor)
-                        .border_1()
-                        .border_color(palette.border)
+                    ui::input_box(palette)
+                        .w(px(240.0))
+                        .min_w(px(120.0))
                         .child(
-                            Input::new(find_replace_input)
+                            ui::input(find_replace_input)
                                 .id("find-replace-input")
-                                .aria_label("替换")
-                                .appearance(false),
+                                .aria_label("替换"),
                         ),
                 )
+                .child(div().flex_shrink_0().w(px(56.0)))
                 .child(small_btn("find-replace-btn", "替换", palette, on_replace, cx))
                 .child(small_btn(
                     "find-replace-all-btn",
@@ -435,16 +401,7 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
     let mut list_children = Vec::new();
     for (g_idx, group) in groups.iter().enumerate() {
         list_children.push(
-            div()
-                .id(("month-group", g_idx))
-                .test_support()
-                .aria_label(group.label.clone())
-                .px(px(12.0))
-                .pt(px(10.0))
-                .pb(px(4.0))
-                .text_size(px(11.0))
-                .text_color(palette.text_muted)
-                .child(group.label.clone())
+            ui::group_label(("month-group", g_idx), group.label.clone(), palette)
                 .into_any_element(),
         );
 
@@ -455,12 +412,12 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
             let rel = entry.rel_path.clone();
             let on_sel = on_select_article.clone();
             let date_text = format_entry_date(entry, sort_mode);
-            let date_color = if entry.has_inferred_date() || sort_mode == ArticleSortMode::ModifiedTime
-            {
-                palette.text_muted
-            } else {
-                palette.text.alpha(0.75)
-            };
+            let date_color =
+                if entry.has_inferred_date() || sort_mode == ArticleSortMode::ModifiedTime {
+                    palette.text_muted
+                } else {
+                    palette.text.alpha(0.75)
+                };
 
             list_children.push(
                 div()
@@ -502,6 +459,12 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
                             .when(entry.draft, |el| {
                                 el.child(
                                     div()
+                                        .px(px(5.0))
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(3.0))
+                                        .bg(palette.bg_hover)
                                         .text_size(px(10.0))
                                         .text_color(palette.text_muted)
                                         .flex_shrink_0()
@@ -534,21 +497,13 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
         .border_color(palette.border)
         // Header row
         .child(
-            div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(palette.border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
+            ui::panel_header(palette)
                 .child(
                     div()
                         .id("left-sidebar-header")
                         .test_support()
                         .aria_label("文章")
+                        .text_size(px(13.0))
                         .text_color(palette.text)
                         .child("文章"),
                 )
@@ -559,65 +514,36 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
                         .items_center()
                         .gap(px(4.0))
                         .child(
-                            div()
-                                .id("new-article-button")
-                                .role(Role::Button)
-                                .test_support()
-                                .aria_label("新建文章")
-                                .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.bg_editor)
-                                .text_size(px(11.0))
-                                .text_color(palette.text)
-                                .hover(|s| s.bg(palette.bg_hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_new_article(this, window, cx);
-                                }))
-                                .child("新建文章"),
-                        )
-                        .child(
-                            div()
-                                .id("open-folder-button")
-                                .role(Role::Button)
-                                .test_support()
+                            ui::button("open-folder-button", "目录", ButtonKind::Ghost, palette)
                                 .aria_label("打开文件夹")
-                                .cursor_pointer()
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(palette.text_muted)
-                                .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_open_folder(this, window, cx);
-                                }))
-                                .child("目录"),
+                                })),
+                        )
+                        .child(
+                            ui::button(
+                                "new-article-button",
+                                "新建文章",
+                                ButtonKind::Secondary,
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    on_new_article(this, window, cx);
+                                },
+                            )),
                         ),
                 ),
         )
         // Filter tabs + sort toggle
         .child(
-            div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(palette.border.alpha(0.7))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .text_size(px(11.0))
+            ui::panel_toolbar(palette)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap(px(2.0))
                         .child({
                             let f = on_set_filter.clone();
                             filter_tab(
@@ -659,21 +585,17 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
                         }),
                 )
                 .child(
-                    div()
-                        .id("sort-mode-toggle")
-                        .role(Role::Button)
-                        .test_support()
-                        .aria_label(sort_mode.label())
-                        .cursor_pointer()
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .text_color(palette.text_muted)
-                        .hover(|s| s.bg(palette.bg_hover).text_color(palette.text))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_toggle_sort(this, window, cx);
-                        }))
-                        .child(sort_mode.label()),
+                    ui::button(
+                        "sort-mode-toggle",
+                        sort_mode.label(),
+                        ButtonKind::Ghost,
+                        palette,
+                    )
+                    .h(px(ui::CHIP_H))
+                    .px(px(6.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_toggle_sort(this, window, cx);
+                    })),
                 ),
         )
         // Tag filter chips
@@ -681,72 +603,36 @@ pub fn render_left_sidebar_opened<V: gpui_kit::Render>(
             let f_all = on_set_tag.clone();
             col.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .flex_shrink_0()
+                    .px(px(ui::PANEL_PX - 4.0))
+                    .py(px(5.0))
                     .border_b_1()
-                    .border_color(palette.border.alpha(0.6))
+                    .border_color(palette.border)
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
+                    .gap(px(2.0))
                     .child(
-                        div()
-                            .id("tag-chip-all")
+                        ui::tab("tag-chip-all", "全部标签", selected_tag.is_none(), palette)
                             .role(Role::Button)
-                            .test_support()
-                            .aria_label("全部标签")
-                            .aria_selected(selected_tag.is_none())
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .bg(if selected_tag.is_none() {
-                                palette.selection
-                            } else {
-                                palette.bg_editor.alpha(0.6)
-                            })
-                            .text_color(if selected_tag.is_none() {
-                                palette.accent
-                            } else {
-                                palette.text_muted
-                            })
-                            .hover(|s| s.bg(palette.bg_hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 f_all(this, None, window, cx);
-                            }))
-                            .child("全部标签"),
+                            })),
                     )
                     .children(all_tags.iter().enumerate().map(|(idx, tag)| {
                         let f_tag = on_set_tag.clone();
                         let active = selected_tag == Some(tag.as_str());
                         let tag_owned = tag.clone();
-                        div()
-                            .id(("tag-chip", idx))
+                        ui::tab(("tag-chip", idx), tag.clone(), active, palette)
                             .role(Role::Button)
-                            .test_support()
-                            .aria_label(tag.clone())
-                            .aria_selected(active)
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .bg(if active {
-                                palette.selection
-                            } else {
-                                palette.bg_editor.alpha(0.6)
-                            })
-                            .text_color(if active {
-                                palette.accent
-                            } else {
-                                palette.text_muted
-                            })
-                            .hover(|s| s.bg(palette.bg_hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let next = if active { None } else { Some(tag_owned.clone()) };
+                                let next = if active {
+                                    None
+                                } else {
+                                    Some(tag_owned.clone())
+                                };
                                 f_tag(this, next, window, cx);
                             }))
-                            .child(tag.clone())
                     })),
             )
         })
@@ -848,16 +734,7 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
     if active_tab == RightSidebarTab::Versions {
         for (sec_idx, section) in timeline_sections.iter().enumerate() {
             section_elements.push(
-                div()
-                    .id(("timeline-group", sec_idx))
-                    .test_support()
-                    .aria_label(section.label)
-                    .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(palette.text_muted)
-                    .child(section.label)
+                ui::group_label(("timeline-group", sec_idx), section.label, palette)
                     .into_any_element(),
             );
 
@@ -1010,128 +887,91 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
         .bg(palette.bg_surface)
         .border_l_1()
         .border_color(palette.border)
-        // Header with tabs and contextual action button(s)
+        // Header with tabs
         .child(
-            div()
-                .px(px(10.0))
-                .py(px(7.0))
-                .border_b_1()
-                .border_color(palette.border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .flex_shrink_0()
-                        .child(right_tab_btn(
-                            "right-sidebar-header",
-                            "版本",
-                            active_tab == RightSidebarTab::Versions,
-                            palette,
-                            move |this, window, cx| {
-                                on_select_tab_1(this, RightSidebarTab::Versions, window, cx);
-                            },
-                            cx,
-                        ))
-                        .child(right_tab_btn(
-                            "right-tab-s3",
-                            "图床",
-                            active_tab == RightSidebarTab::S3,
-                            palette,
-                            move |this, window, cx| {
-                                on_select_tab_2(this, RightSidebarTab::S3, window, cx);
-                            },
-                            cx,
-                        )),
-                )
-                .when(
-                    active_tab == RightSidebarTab::Versions && has_active_article,
-                    |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id("tag-version-button")
-                                        .role(Role::Button)
-                                        .test_support()
-                                        .aria_label("标记版本")
-                                        .cursor_pointer()
-                                        .px(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .bg(palette.bg_editor)
-                                        .text_size(px(10.5))
-                                        .text_color(palette.text)
-                                        .hover(|s| s.bg(palette.bg_hover))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_open_tag_prompt(this, window, cx);
-                                        }))
-                                        .child("标记版本"),
+            ui::panel_header(palette).px(px(ui::PANEL_PX - 4.0)).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .child(right_tab_btn(
+                        "right-sidebar-header",
+                        "版本",
+                        active_tab == RightSidebarTab::Versions,
+                        palette,
+                        move |this, window, cx| {
+                            on_select_tab_1(this, RightSidebarTab::Versions, window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(right_tab_btn(
+                        "right-tab-s3",
+                        "图床",
+                        active_tab == RightSidebarTab::S3,
+                        palette,
+                        move |this, window, cx| {
+                            on_select_tab_2(this, RightSidebarTab::S3, window, cx);
+                        },
+                        cx,
+                    )),
+            ),
+        )
+        // Actions for the active tab, in a row of the same height as the left filters
+        .child(
+            ui::panel_toolbar(palette)
+                .justify_end()
+                .when(active_tab == RightSidebarTab::Versions, |row| {
+                    if has_active_article {
+                        row.when(is_git_repo, |row| {
+                            row.child(
+                                ui::button(
+                                    "git-commit-button",
+                                    "提交到 git",
+                                    ButtonKind::Ghost,
+                                    palette,
                                 )
-                                .when(is_git_repo, |actions| {
-                                    actions.child(
-                                        div()
-                                            .id("git-commit-button")
-                                            .role(Role::Button)
-                                            .test_support()
-                                            .aria_label("提交到 git")
-                                            .cursor_pointer()
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .border_1()
-                                            .border_color(palette.border)
-                                            .bg(palette.bg_editor)
-                                            .text_size(px(10.5))
-                                            .text_color(palette.text_muted)
-                                            .hover(|s| {
-                                                s.bg(palette.bg_hover).text_color(palette.text)
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                on_open_git_prompt(this, window, cx);
-                                            }))
-                                            .child("提交到 git"),
-                                    )
-                                }),
+                                .h(px(ui::CHIP_H))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        on_open_git_prompt(this, window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            ui::button(
+                                "tag-version-button",
+                                "标记版本",
+                                ButtonKind::Secondary,
+                                palette,
+                            )
+                            .h(px(ui::CHIP_H))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    on_open_tag_prompt(this, window, cx);
+                                },
+                            )),
                         )
-                    },
-                )
+                    } else {
+                        row
+                    }
+                })
                 .when(active_tab == RightSidebarTab::S3, |row| {
                     row.child(
-                        div()
-                            .id("s3-open-settings-btn")
-                            .role(Role::Button)
-                            .test_support()
-                            .aria_label("配置 S3")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.bg_editor)
-                            .text_size(px(11.0))
-                            .text_color(palette.text)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        ui::button(
+                            "s3-open-settings-btn",
+                            "配置 S3",
+                            ButtonKind::Secondary,
+                            palette,
+                        )
+                        .h(px(ui::CHIP_H))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 on_open_s3_settings_1(this, window, cx);
-                            }))
-                            .child("配置 S3"),
+                            },
+                        )),
                     )
                 }),
         )
@@ -1154,19 +994,11 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
                             .gap(px(6.0))
                             .text_size(px(12.0))
                             .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_editor)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Input::new(tag_name_input)
-                                            .id("tag-name-input")
-                                            .aria_label("版本名称")
-                                            .appearance(false),
-                                    ),
+                                ui::input_box(palette).child(
+                                    ui::input(tag_name_input)
+                                        .id("tag-name-input")
+                                        .aria_label("版本名称"),
+                                ),
                             )
                             .when_some(prompt_error.map(ToOwned::to_owned), |box_el, err| {
                                 box_el.child(
@@ -1228,19 +1060,11 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
                             .gap(px(6.0))
                             .text_size(px(12.0))
                             .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_editor)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Input::new(git_commit_input)
-                                            .id("git-commit-input")
-                                            .aria_label("提交说明")
-                                            .appearance(false),
-                                    ),
+                                ui::input_box(palette).child(
+                                    ui::input(git_commit_input)
+                                        .id("git-commit-input")
+                                        .aria_label("提交说明"),
+                                ),
                             )
                             .when_some(prompt_error.map(ToOwned::to_owned), |box_el, err| {
                                 box_el.child(
@@ -1286,50 +1110,53 @@ pub fn render_right_sidebar_content<V: gpui_kit::Render>(
                     )
                 })
                 // Restore bar when previewing a version diff
-                .when(version_diff_active && previewing_version_id.is_some(), |col| {
-                    col.child(
-                        div()
-                            .id("version-diff-actions")
-                            .test_support()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_b_1()
-                            .border_color(palette.border)
-                            .bg(palette.bg_overlay)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .text_size(px(11.0))
-                            .child(
-                                div()
-                                    .id("restore-version-button")
-                                    .role(Role::Button)
-                                    .test_support()
-                                    .aria_label("恢复此版本")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.accent)
-                                    .text_color(palette.bg_editor)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_restore_version(this, window, cx);
-                                    }))
-                                    .child("恢复此版本"),
-                            )
-                            .child(small_btn(
-                                "exit-diff-button",
-                                "退出对比",
-                                palette,
-                                move |this, window, cx| {
-                                    on_exit_diff(this, window, cx);
-                                },
-                                cx,
-                            )),
-                    )
-                })
+                .when(
+                    version_diff_active && previewing_version_id.is_some(),
+                    |col| {
+                        col.child(
+                            div()
+                                .id("version-diff-actions")
+                                .test_support()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .bg(palette.bg_overlay)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .id("restore-version-button")
+                                        .role(Role::Button)
+                                        .test_support()
+                                        .aria_label("恢复此版本")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.accent)
+                                        .text_color(palette.bg_editor)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_restore_version(this, window, cx);
+                                        }))
+                                        .child("恢复此版本"),
+                                )
+                                .child(small_btn(
+                                    "exit-diff-button",
+                                    "退出对比",
+                                    palette,
+                                    move |this, window, cx| {
+                                        on_exit_diff(this, window, cx);
+                                    },
+                                    cx,
+                                )),
+                        )
+                    },
+                )
                 // Timeline list or empty state
                 .child(
                     div()
@@ -1826,28 +1653,11 @@ fn right_tab_btn<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Tab)
-        .test_support()
-        .aria_label(label)
-        .aria_selected(active)
-        .cursor_pointer()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .when(active, |el| el.bg(palette.selection))
-        .text_size(px(12.0))
-        .text_color(if active {
-            palette.accent
-        } else {
-            palette.text_muted
-        })
-        .hover(|s| s.bg(palette.bg_hover))
+    ui::tab(id, label, active, palette)
+        .text_size(px(13.0))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_click(this, window, cx);
         }))
-        .child(label)
 }
 
 fn indexed_btn<V: gpui_kit::Render>(
@@ -1857,26 +1667,13 @@ fn indexed_btn<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .test_support()
-        .aria_label(label)
-        .cursor_pointer()
-        .flex_shrink_0()
+    ui::button(id, label, ButtonKind::Secondary, palette)
+        .h(px(20.0))
         .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.bg_editor)
-        .text_size(px(10.5))
-        .text_color(palette.text)
-        .hover(|s| s.bg(palette.bg_hover))
+        .text_size(px(11.0))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_click(this, window, cx);
         }))
-        .child(label)
 }
 
 fn shorten_url(raw: &str) -> String {
@@ -1911,24 +1708,11 @@ fn small_btn<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .test_support()
-        .aria_label(label)
-        .cursor_pointer()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.bg_editor)
-        .text_color(palette.text)
-        .hover(|s| s.bg(palette.bg_hover))
-        .on_click(cx.listener(move |this, _, window, cx| {
+    ui::button(id, label, ButtonKind::Secondary, palette).on_click(cx.listener(
+        move |this, _, window, cx| {
             on_click(this, window, cx);
-        }))
-        .child(label)
+        },
+    ))
 }
 
 fn filter_tab<V: gpui_kit::Render>(
@@ -1939,27 +1723,9 @@ fn filter_tab<V: gpui_kit::Render>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .role(Role::Tab)
-        .test_support()
-        .aria_label(label)
-        .aria_selected(active)
-        .cursor_pointer()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .when(active, |el| el.bg(palette.selection))
-        .text_color(if active {
-            palette.accent
-        } else {
-            palette.text_muted
-        })
-        .hover(|s| s.bg(palette.bg_hover))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on_click(this, window, cx);
-        }))
-        .child(label)
+    ui::tab(id, label, active, palette).on_click(cx.listener(move |this, _, window, cx| {
+        on_click(this, window, cx);
+    }))
 }
 
 fn format_entry_date(entry: &ArticleEntry, sort_mode: ArticleSortMode) -> String {
