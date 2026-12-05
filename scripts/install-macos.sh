@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Installs or updates NAoi from the latest GitHub Release.
+#
+#   curl -fsSL https://raw.githubusercontent.com/IcyBlue17/NAoi/main/scripts/install-macos.sh | bash
+#
+# Files downloaded with curl carry no quarantine flag, so Gatekeeper does not ask
+# again after each update. The script checks the DMG checksum and that the app is
+# signed with the pinned NAoi release certificate before replacing anything.
+set -euo pipefail
+
+REPO="IcyBlue17/NAoi"
+PINNED_CERT_SHA1="6ea0a3b8da57d0fb285074a2d912e7f068f31ebb"
+INSTALL_DIR="${NAOI_INSTALL_DIR:-/Applications}"
+
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  :
+else
+  echo "NAoi only ships an Apple Silicon build for macOS" >&2
+  exit 1
+fi
+
+if [ -n "${NAOI_VERSION:-}" ]; then
+  TAG="v${NAOI_VERSION#v}"
+else
+  LATEST_URL="$(curl -fsSLo /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  TAG="${LATEST_URL##*/}"
+fi
+VERSION="${TAG#v}"
+if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+  echo "could not find the latest NAoi release" >&2
+  exit 1
+fi
+
+DMG_NAME="NAoi-${VERSION}-macos-arm64.dmg"
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/naoi-install.XXXXXX")"
+MOUNT_DIR="$WORK_DIR/mnt"
+
+cleanup() {
+  if [ -d "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -quiet >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+echo "Downloading NAoi ${VERSION}"
+curl -fL --progress-bar -o "$WORK_DIR/$DMG_NAME" "$BASE_URL/$DMG_NAME"
+curl -fsSL -o "$WORK_DIR/$DMG_NAME.sha256" "$BASE_URL/$DMG_NAME.sha256"
+
+(cd "$WORK_DIR" && shasum -a 256 -c "$DMG_NAME.sha256" >/dev/null)
+echo "Checksum OK"
+
+mkdir -p "$MOUNT_DIR"
+hdiutil attach "$WORK_DIR/$DMG_NAME" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
+
+APP_SRC="$MOUNT_DIR/NAoi.app"
+codesign --verify --deep --strict "$APP_SRC"
+REQ="$(codesign -d -r- "$APP_SRC" 2>&1 | tr 'A-F' 'a-f')"
+if printf '%s\n' "$REQ" | grep -q "certificate leaf = h\"${PINNED_CERT_SHA1}\""; then
+  echo "Signature OK (NAoi release certificate)"
+else
+  echo "NAoi.app is not signed with the NAoi release certificate, not installing" >&2
+  printf '%s\n' "$REQ" >&2
+  exit 1
+fi
+
+if pgrep -xq naoi-app; then
+  echo "Quitting the running NAoi"
+  osascript -e 'tell application id "io.github.icyblue17.naoi" to quit' >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if pgrep -xq naoi-app; then
+      sleep 1
+    else
+      break
+    fi
+  done
+fi
+
+TARGET="$INSTALL_DIR/NAoi.app"
+STAGED="$INSTALL_DIR/.NAoi.app.installing"
+rm -rf "$STAGED"
+ditto "$APP_SRC" "$STAGED"
+xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
+rm -rf "$TARGET"
+mv "$STAGED" "$TARGET"
+
+echo "Installed NAoi ${VERSION} to $TARGET"

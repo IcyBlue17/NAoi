@@ -78,6 +78,11 @@ jobs:
   macos-arm64-dmg:
     name: macOS arm64 DMG
     runs-on: macos-15
+    env:
+      # Every self-signed build must use this one certificate. The app's designated
+      # requirement pins it, so keychain access survives updates only while it stays
+      # the same. Changing it is a breaking change for every installed copy.
+      NAOI_SIGNING_CERT_SHA1: 6EA0A3B8DA57D0FB285074A2D912E7F068F31EBB
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -156,6 +161,35 @@ jobs:
           security find-identity -p codesigning "$KEYCHAIN_PATH"
 
           rm -f "$P12_PATH"
+
+          CERT_PEM="${RUNNER_TEMP}/signing-cert.pem"
+          security find-certificate -c "$SIGNING_IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
+          CERT_SHA1="$(openssl x509 -in "$CERT_PEM" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr 'a-f' 'A-F')"
+          echo "Signing certificate SHA-1: $CERT_SHA1"
+          openssl x509 -in "$CERT_PEM" -noout -subject -enddate
+
+          if [ "$SIGNING_MODE" = "self-signed" ]; then
+            if [ "$CERT_SHA1" = "$NAOI_SIGNING_CERT_SHA1" ]; then
+              echo "certificate matches the pinned release certificate"
+            else
+              echo "signing certificate $CERT_SHA1 is not the pinned release certificate $NAOI_SIGNING_CERT_SHA1" >&2
+              echo "MACOS_SIGNING_CERT_P12 was replaced. Restore the original .p12 or update NAOI_SIGNING_CERT_SHA1 on purpose." >&2
+              exit 1
+            fi
+          fi
+
+          if openssl x509 -in "$CERT_PEM" -noout -checkend 0 >/dev/null; then
+            :
+          else
+            echo "signing certificate has expired" >&2
+            exit 1
+          fi
+          if openssl x509 -in "$CERT_PEM" -noout -checkend 15552000 >/dev/null; then
+            :
+          else
+            echo "::warning::signing certificate expires within 180 days"
+          fi
+          rm -f "$CERT_PEM"
 
           {
             echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
