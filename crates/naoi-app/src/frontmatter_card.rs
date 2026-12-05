@@ -840,11 +840,9 @@ fn extract_time_suffix(date_opt: Option<&str>) -> String {
     let Some(raw) = date_opt.map(str::trim) else {
         return String::new();
     };
-    if raw.len() > 10 {
-        raw[10..].to_string()
-    } else {
-        String::new()
-    }
+    // `get` instead of indexing: a date such as "2024年5月17日" has no character boundary at
+    // byte 10.
+    raw.get(10..).map(str::to_string).unwrap_or_default()
 }
 
 fn today_formatted_like(existing: &str) -> String {

@@ -999,3 +999,28 @@ fn gutter_revert_start_and_empty_edge_cases() {
     assert_eq!(revert_hunk("hello\n", &added_from_empty[0]), "");
 }
 
+
+#[test]
+fn new_article_scaffold_handles_cjk_file_names() {
+    // "自我介绍" is 12 bytes; byte 10 falls inside the fourth character.
+    let docs = [
+        ("---\ntitle: 自我介绍\n---\n正文\n", Some("自我介绍.md")),
+        ("# 标题\n", Some("中文文件名很长的文章.md")),
+        ("---\ntitle: x\n---\n", Some("2024-05-17-自我介绍.md")),
+    ];
+    let draft =
+        naoi_md::scaffold_new_article_with_filenames(&docs, "新文章", "2026-12-05T05:55:53");
+    assert!(draft.filename.ends_with("新文章.md"), "{}", draft.filename);
+}
+
+#[test]
+fn meta_from_cjk_file_name_without_date() {
+    let meta = naoi_md::extract_meta(
+        "没有日期的正文\n",
+        &naoi_md::ExtractContext {
+            file_name: Some("自我介绍.md"),
+            modified_time: None,
+        },
+    );
+    assert_eq!(meta.date, None);
+}

@@ -1030,3 +1030,15 @@ fn dir_only_ignore_rules_match_descendant_files_and_skip_same_named_files() {
     assert!(matcher.is_ignored("root_only/skip.md", false));
     assert!(!matcher.is_ignored("sub/root_only/skip.md", false));
 }
+
+#[test]
+fn scan_handles_cjk_file_names_without_dates() {
+    let ws_tmp = tempdir().expect("temp workspace");
+    let app_tmp = tempdir().expect("temp app dirs");
+    let dirs = AppDirs::from_base(app_tmp.path());
+    // No date in the front matter, so the scanner falls back to the file name.
+    fs::write(ws_tmp.path().join("自我介绍.md"), "# 自我介绍\n正文\n").unwrap();
+    fs::write(ws_tmp.path().join("中文长文件名.md"), "---\ntitle: 中文\n---\n").unwrap();
+    let index = scan_workspace(ws_tmp.path(), &[], &dirs).expect("scan workspace");
+    assert_eq!(index.articles.len(), 2);
+}
