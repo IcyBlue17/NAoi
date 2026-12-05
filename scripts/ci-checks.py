@@ -63,8 +63,8 @@ def strip_allowed_bangs(line: str, suffix: str, line_no: int) -> str:
         s = re.sub(BANG + r"\[[^\]]*\]", "[IMG]", s)
         s = s.replace('"' + BANG + '[', '"[')
     if suffix == ".rs":
-        # Rust macro calls, inequality checks, boolean negations, and YAML tag byte literal
-        s = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*" + BANG + r"[\(\[\{]", "MACRO(", s)
+        # Rust macro calls (also with a space before the brace, as rustfmt writes them), inequality checks, boolean negations, and YAML tag byte literal
+        s = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*" + BANG + r"\s*[\(\[\{]", "MACRO(", s)
         s = s.replace(BANG + "=", " NEQ ")
         s = s.replace("b'" + BANG + "'", "b'TAG'")
         s = re.sub(r"(^|[\s(\[,;&|:{=])" + BANG + r"(?=[A-Za-z_(\[*])", r"\1NOT_", s)
