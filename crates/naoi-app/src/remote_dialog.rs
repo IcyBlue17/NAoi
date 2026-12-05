@@ -15,6 +15,8 @@ pub const LABEL_PASSWORD: &str = "密码";
 pub const PLACEHOLDER_HOST: &str = "user@host";
 pub const PLACEHOLDER_FOLDER: &str = "~/blog";
 pub const LABEL_CONNECT: &str = "连接";
+pub const LABEL_REMEMBER: &str = "记住密码";
+pub const LABEL_FORGET: &str = "忘记已保存的密码";
 pub const STATUS_CONNECTING: &str = "连接中";
 pub const DROPPED_LABEL: &str = "远程连接已断开";
 pub const DROPPED_RECONNECT: &str = "重新连接";
@@ -24,6 +26,10 @@ pub fn failure_text(reason: &str) -> String {
     format!("连接失败：{reason}")
 }
 
+pub fn forgot_text(key: &str) -> String {
+    format!("已从钥匙串删除 {key} 的密码")
+}
+
 pub struct ConnectDialogState {
     pub open: bool,
     pub host_input: Entity<InputState>,
@@ -31,7 +37,11 @@ pub struct ConnectDialogState {
     pub password_input: Entity<InputState>,
     /// Set after authentication failed; shows the password field.
     pub password_needed: bool,
+    /// Save a typed password in the OS keychain once it works.
+    pub remember_password: bool,
     pub error: Option<String>,
+    /// A neutral message, such as a password having been forgotten.
+    pub notice: Option<String>,
 }
 
 impl ConnectDialogState {
@@ -47,7 +57,9 @@ impl ConnectDialogState {
                     .masked(true)
             }),
             password_needed: false,
+            remember_password: true,
             error: None,
+            notice: None,
         }
     }
 
@@ -55,6 +67,7 @@ impl ConnectDialogState {
         self.open = true;
         self.password_needed = false;
         self.error = None;
+        self.notice = None;
         self.host_input.update(cx, |s, cx| s.set_value(host, window, cx));
         self.folder_input
             .update(cx, |s, cx| s.set_value(folder, window, cx));
@@ -67,6 +80,7 @@ impl ConnectDialogState {
         self.open = false;
         self.password_needed = false;
         self.error = None;
+        self.notice = None;
     }
 
     pub fn host(&self, cx: &App) -> String {
@@ -94,6 +108,8 @@ impl ConnectDialogState {
         on_close: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_pick_recent: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+        on_toggle_remember: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+        on_forget: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         cx: &mut Context<V>,
     ) -> Option<gpui_kit::AnyElement> {
         if !self.open {
@@ -180,6 +196,38 @@ impl ConnectDialogState {
                             LABEL_PASSWORD,
                             &self.password_input,
                         ))
+                        .child({
+                            let checked = self.remember_password;
+                            div()
+                                .id("connect-remember-password")
+                                .role(Role::CheckBox)
+                                .test_support()
+                                .aria_label(LABEL_REMEMBER)
+                                .aria_selected(checked)
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(palette.text)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_toggle_remember(this, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(12.0))
+                                        .rounded(px(2.0))
+                                        .border_1()
+                                        .border_color(if checked {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .when(checked, |b| b.bg(palette.accent)),
+                                )
+                                .child("记住密码（保存在系统钥匙串）")
+                        })
                     })
                     .when_some(self.error.clone(), |col, err| {
                         col.child(
@@ -192,8 +240,39 @@ impl ConnectDialogState {
                                 .child(err),
                         )
                     })
+                    .when_some(self.notice.clone(), |col, note| {
+                        col.child(
+                            div()
+                                .id("connect-notice")
+                                .test_support()
+                                .aria_label(SharedString::from(note.clone()))
+                                .text_size(px(12.0))
+                                .text_color(palette.text_muted)
+                                .child(note),
+                        )
+                    })
                     .child(
-                        div().flex().flex_row().justify_end().child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("connect-forget-password")
+                                    .role(Role::Button)
+                                    .test_support()
+                                    .aria_label(LABEL_FORGET)
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.text_color(palette.text))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        on_forget(this, window, cx);
+                                    }))
+                                    .child(LABEL_FORGET),
+                            )
+                            .child(
                             div()
                                 .id("connect-submit-btn")
                                 .role(Role::Button)

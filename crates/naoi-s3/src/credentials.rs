@@ -166,7 +166,7 @@ impl SystemKeyringStore {
     /// Connects strictly to the native OS keyring using a custom service name.
     pub fn try_native_with_service(service: impl Into<String>) -> Result<Self> {
         let service = normalize_service(service.into())?;
-        let (store, backend) = init_native_keyring_store()?;
+        let (store, backend) = native_keyring_store()?;
         Ok(Self {
             store,
             service,
@@ -313,28 +313,30 @@ fn normalize_service(service: String) -> Result<String> {
     Ok(trimmed)
 }
 
+/// Opens the OS native keyring backend: macOS Keychain, Windows Credential Manager or the
+/// Linux Secret Service. Shared by every secret NAoi keeps.
 #[cfg(target_os = "macos")]
-fn init_native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
+pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
     let store = apple_native_keyring_store::keychain::Store::new()
         .context("failed to open macOS Keychain store")?;
     Ok((store, "apple-keychain"))
 }
 
 #[cfg(target_os = "windows")]
-fn init_native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
+pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
     let store = windows_native_keyring_store::Store::new()
         .context("failed to open Windows Credential Manager store")?;
     Ok((store, "windows-credential-manager"))
 }
 
 #[cfg(target_os = "linux")]
-fn init_native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
+pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
     let store = zbus_secret_service_keyring_store::Store::new()
         .context("failed to connect to Linux Secret Service over DBus")?;
     Ok((store, "linux-secret-service"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn init_native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
+pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
     bail!("native keyring store is not supported on this platform")
 }

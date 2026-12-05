@@ -5,6 +5,7 @@ pub mod frontmatter_card;
 pub mod menus;
 pub mod overlay;
 pub mod remote_dialog;
+pub mod remote_passwords;
 pub mod settings_modal;
 pub mod workspace;
 
@@ -2176,6 +2177,16 @@ mod tests {
         app_dirs: AppDirs,
         connector: workspace::Connector,
     ) -> (WindowHandle<Root>, Entity<NaoiApp>) {
+        let passwords = Arc::new(remote_passwords::MemoryPasswordStore::new());
+        open_remote_test_window_with_passwords(cx, app_dirs, connector, passwords)
+    }
+
+    fn open_remote_test_window_with_passwords(
+        cx: &mut TestAppContext,
+        app_dirs: AppDirs,
+        connector: workspace::Connector,
+        passwords: Arc<dyn remote_passwords::PasswordStore>,
+    ) -> (WindowHandle<Root>, Entity<NaoiApp>) {
         cx.update(|cx| {
             init_app(cx).expect("app initialization should succeed");
             let bounds = Bounds::new(Point::default(), size(px(1160.0), px(760.0)));
@@ -2187,11 +2198,12 @@ mod tests {
                 cx,
                 |window, cx| {
                     cx.new(|cx| {
-                        NaoiApp::new_with_connector(
+                        NaoiApp::new_with_remote_services(
                             window,
                             app_dirs,
                             Arc::new(MemoryCredentialStore::new()),
                             connector,
+                            passwords,
                             cx,
                         )
                     })
@@ -2524,6 +2536,104 @@ mod tests {
         assert_eq!(opts[0].server_path.as_deref(), Some("/opt/naoi-server"));
         assert_eq!(opts[0].port_forwards.len(), 1);
         assert_eq!(opts[0].port_forwards[0].local_port, Some(14000));
+    }
+
+    #[gpui_kit::test]
+    fn remote_password_is_remembered_and_forgotten(cx: &mut TestAppContext) {
+        use remote_passwords::{MemoryPasswordStore, PasswordStore};
+        let blog = tempfile::tempdir().unwrap();
+        let remote_data = tempfile::tempdir().unwrap();
+        let local_data = tempfile::tempdir().unwrap();
+        fs::write(blog.path().join("a.md"), "# a\n").unwrap();
+        let dirs = AppDirs::from_base(local_data.path());
+
+        let slot: SharedTransport = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inner = loopback_connector(remote_data.path(), Arc::clone(&slot), Arc::clone(&seen));
+        // Only the password "secret" is accepted.
+        let connector: workspace::Connector = Arc::new(move |opts| {
+            if opts.password.as_deref() != Some("secret") {
+                return Err(anyhow::Error::new(naoi_remote::AuthFailed {
+                    user: "me".to_string(),
+                    details: vec!["password".to_string()],
+                    password_tried: opts.password.is_some(),
+                }));
+            }
+            inner(opts)
+        });
+        let store = Arc::new(MemoryPasswordStore::new());
+        let (handle, app) = open_remote_test_window_with_passwords(
+            cx,
+            dirs.clone(),
+            Arc::clone(&connector),
+            store.clone(),
+        );
+        let folder = blog.path().to_string_lossy().into_owned();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |a, cx| a.open_connect_remote(window, cx));
+        })
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect("me@fakehost".into(), folder.clone(), None, None, cx)
+            })
+        });
+        pump(cx, handle, &app, "refused attempt", |a, _| {
+            !a.is_remote_connecting() && a.connect_dialog_needs_password()
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("connect-remember-password").visible());
+            assert!(window.find("connect-forget-password").visible());
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect(
+                    "me@fakehost".into(),
+                    folder.clone(),
+                    Some("secret".into()),
+                    None,
+                    cx,
+                )
+            })
+        });
+        pump(cx, handle, &app, "connection with password", |a, _| {
+            a.is_remote_connected()
+        });
+        assert_eq!(
+            store.get("me@fakehost:22").unwrap().as_deref(),
+            Some("secret")
+        );
+        let settings_text =
+            fs::read_to_string(dirs.settings_path()).unwrap_or_default();
+        assert!(!settings_text.contains("secret"));
+
+        // Connecting again without typing uses the saved password.
+        cx.update(|cx| app.update(cx, |a, cx| a.disconnect_remote(cx)));
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.begin_remote_connect("me@fakehost:22".into(), folder.clone(), None, None, cx)
+            })
+        });
+        pump(cx, handle, &app, "connection with saved password", |a, _| {
+            a.is_remote_connected()
+        });
+        assert!(cx.update(|cx| app.read(cx).has_saved_remote_password("me@fakehost")));
+
+        // Forgetting removes it.
+        cx.update(|cx| app.update(cx, |a, cx| a.forget_remote_password("me@fakehost", cx)));
+        let notice = cx.update(|cx| app.read(cx).connect_dialog_notice().map(str::to_string));
+        assert_eq!(notice.as_deref(), Some("已从钥匙串删除 me@fakehost:22 的密码"));
+        for _ in 0..100 {
+            if store.get("me@fakehost:22").unwrap().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.get("me@fakehost:22").unwrap(), None);
     }
 
     // Real ssh end to end run. Needs a reachable ssh server and a built naoi-server:
