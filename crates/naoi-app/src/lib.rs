@@ -8,6 +8,7 @@ pub mod remote_dialog;
 pub mod remote_passwords;
 pub mod settings_modal;
 pub mod ui;
+pub mod updater;
 pub mod workspace;
 
 use anyhow::{Context, bail};

@@ -73,6 +73,7 @@ pub fn build_menus(state: &MenuState) -> Vec<Menu> {
     if cfg!(target_os = "macos") {
         menus.push(Menu::new("NAoi").items([
             MenuItem::action("关于 NAoi", actions::About),
+            MenuItem::action("检查更新…", actions::CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("设置…", actions::OpenSettings),
             MenuItem::separator(),
@@ -201,6 +202,7 @@ pub fn build_menus(state: &MenuState) -> Vec<Menu> {
     ];
     if !cfg!(target_os = "macos") {
         help.push(MenuItem::separator());
+        help.push(MenuItem::action("检查更新…", actions::CheckForUpdates));
         help.push(MenuItem::action("关于 NAoi", actions::About));
     }
     menus.push(Menu::new("帮助").items(help));

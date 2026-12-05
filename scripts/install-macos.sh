@@ -6,6 +6,10 @@
 # Files downloaded with curl carry no quarantine flag, so Gatekeeper does not ask
 # again after each update. The script checks the DMG checksum and that the app is
 # signed with the pinned NAoi release certificate before replacing anything.
+#
+# The app's own updater runs this script with NAOI_APP_PATH (bundle to replace),
+# NAOI_WAIT_PID (the running app) and NAOI_RELAUNCH=1. Once the download is
+# verified it prints NAOI_READY, waits for that process to quit, then installs.
 set -euo pipefail
 
 REPO="IcyBlue17/NAoi"
@@ -65,7 +69,22 @@ else
   exit 1
 fi
 
-if pgrep -xq naoi-app; then
+if [ -n "${NAOI_WAIT_PID:-}" ]; then
+  echo "NAOI_READY"
+  # The app quits after reading the line above; keep logging to stderr only.
+  exec >&2
+  for _ in $(seq 1 300); do
+    if kill -0 "$NAOI_WAIT_PID" 2>/dev/null; then
+      sleep 0.2
+    else
+      break
+    fi
+  done
+  if kill -0 "$NAOI_WAIT_PID" 2>/dev/null; then
+    echo "NAoi did not quit, not installing" >&2
+    exit 1
+  fi
+elif pgrep -xq naoi-app; then
   echo "Quitting the running NAoi"
   osascript -e 'tell application id "io.github.icyblue17.naoi" to quit' >/dev/null 2>&1 || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -77,7 +96,8 @@ if pgrep -xq naoi-app; then
   done
 fi
 
-TARGET="$INSTALL_DIR/NAoi.app"
+TARGET="${NAOI_APP_PATH:-$INSTALL_DIR/NAoi.app}"
+INSTALL_DIR="$(dirname "$TARGET")"
 STAGED="$INSTALL_DIR/.NAoi.app.installing"
 rm -rf "$STAGED"
 ditto "$APP_SRC" "$STAGED"
@@ -86,3 +106,7 @@ rm -rf "$TARGET"
 mv "$STAGED" "$TARGET"
 
 echo "Installed NAoi ${VERSION} to $TARGET"
+
+if [ "${NAOI_RELAUNCH:-}" = "1" ]; then
+  open "$TARGET"
+fi

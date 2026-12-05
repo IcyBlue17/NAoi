@@ -101,6 +101,7 @@ pub mod actions {
             OverlayConfirm,
             OverlayCancel,
             About,
+            CheckForUpdates,
             OpenFolder,
             ConnectRemote,
             DisconnectRemote,
@@ -496,6 +497,7 @@ pub struct NaoiApp {
 
     status_notice_seen: Option<(String, std::time::Instant)>,
     status_notice: Option<String>,
+    update_busy: bool,
     last_exported_html: Option<String>,
     last_copied_rich_html: Option<String>,
     exited: bool,
@@ -726,6 +728,7 @@ impl NaoiApp {
             failed_upload_queue_ids: HashMap::new(),
             s3_items: Vec::new(),
             status_notice: None,
+            update_busy: false,
             status_notice_seen: None,
             last_exported_html: None,
             last_copied_rich_html: None,
@@ -790,6 +793,9 @@ impl NaoiApp {
         app.hydrate_s3_panel(cx);
         app.start_background_poller(cx);
         app.refresh_menus(cx);
+        if cfg!(target_os = "macos") && crate::updater::app_bundle().is_some() {
+            app.check_for_updates(false, window, cx);
+        }
         app
     }
 
@@ -4477,6 +4483,105 @@ impl NaoiApp {
         .detach();
     }
 
+    /// Looks up the latest release. `manual` reports "up to date" and errors too;
+    /// the startup check only speaks up when a newer version exists.
+    pub fn check_for_updates(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.status_notice = Some("正在检查更新…".to_string());
+            cx.notify();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { crate::updater::latest_version() })
+                .await;
+            let _ = this.update(cx, |this, _| this.update_busy = false);
+            let current = env!("CARGO_PKG_VERSION");
+            match result {
+                Ok(latest) if crate::updater::is_newer(&latest, current) => {
+                    let can_install =
+                        cfg!(target_os = "macos") && crate::updater::app_bundle().is_some();
+                    let detail = format!("NAoi {latest} 已发布，当前是 {current}。");
+                    let answers: &[&str] = if can_install {
+                        &["安装并重启", "以后"]
+                    } else {
+                        &["打开下载页", "以后"]
+                    };
+                    let rx = cx.prompt(PromptLevel::Info, "有新版本", Some(&detail), answers);
+                    if rx.await == Ok(0) {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if can_install {
+                                this.install_update(latest, window, cx);
+                            } else {
+                                cx.open_url(crate::updater::LATEST_RELEASE_URL);
+                            }
+                        });
+                    }
+                }
+                Ok(_) => {
+                    if manual {
+                        let detail = format!("当前版本 {current}");
+                        let _ = cx
+                            .prompt(PromptLevel::Info, "已是最新版本", Some(&detail), &["好"])
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        let detail = format!("{err:#}");
+                        let _ = cx
+                            .prompt(PromptLevel::Warning, "检查更新失败", Some(&detail), &["好"])
+                            .await;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Downloads and verifies `version`, then quits so the installer can swap the bundle.
+    fn install_update(&mut self, version: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bundle) = crate::updater::app_bundle() else {
+            return;
+        };
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.status_notice = Some(format!("正在下载 NAoi {version}…"));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::updater::download_and_verify(&version, &bundle) })
+                .await;
+            match result {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| this.quit_app(cx));
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_busy = false;
+                        this.status_notice = None;
+                        cx.notify();
+                    });
+                    let detail = format!(
+                        "{err:#}\n\n日志：{}",
+                        crate::updater::update_log_path().display()
+                    );
+                    let _ = cx
+                        .prompt(PromptLevel::Warning, "更新失败", Some(&detail), &["好"])
+                        .await;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_all_on_exit(cx);
         window.remove_window();
@@ -5747,6 +5852,9 @@ impl Render for NaoiApp {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_action(cx.listener(|this, _: &actions::ToggleFocusMode, _, cx| {
                 this.toggle_focus_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CheckForUpdates, window, cx| {
+                this.check_for_updates(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::About, window, cx| {
                 this.show_about(window, cx);
