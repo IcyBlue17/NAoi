@@ -7,6 +7,7 @@ use std::sync::{
 use std::time::Duration;
 
 fn main() {
+    naoi_app::crash_log::install();
     let smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
 
     if smoke_test {

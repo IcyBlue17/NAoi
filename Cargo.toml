@@ -46,4 +46,6 @@ opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Unwind so a panic on a background thread ends that thread (or one remote job) instead
+# of aborting the whole app; see crash_log.rs and the remote worker in backend.rs.
+panic = "unwind"

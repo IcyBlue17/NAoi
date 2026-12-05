@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod crash_log;
 pub mod bars;
 pub mod frontmatter_card;
 pub mod menus;

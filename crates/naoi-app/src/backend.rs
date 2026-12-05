@@ -3,6 +3,7 @@
 // waits for the network. Results come back as `BackendEvent` values that the app polls.
 
 use std::collections::HashMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -254,6 +255,8 @@ pub enum RemoteMsg {
         result: std::result::Result<(String, Option<ArticleEntry>), String>,
     },
     SnapshotsChanged,
+    /// A job panicked; the text is shown as a status notice.
+    JobFailed(String),
     ImageSaved {
         article_rel: String,
         offset: usize,
@@ -298,11 +301,18 @@ pub fn spawn_connect(
     use_cache: bool,
     connect: impl FnOnce() -> Result<Arc<dyn RemoteTransport>> + Send + 'static,
 ) {
-    thread::spawn(move || {
+    let spawned = thread::Builder::new().name("naoi-connect".into()).spawn(move || {
         let result = connect()
             .and_then(|t| open_remote_folder(t, &folder, ignore_patterns, use_cache));
         let _ = tx.send(BackendEvent::Connected { attempt, result });
     });
+    if let Err(err) = spawned {
+        log_spawn_failure("naoi-connect", &err);
+    }
+}
+
+fn log_spawn_failure(name: &str, err: &std::io::Error) {
+    eprintln!("failed to start thread {name}: {err}");
 }
 
 type Job = Box<dyn FnOnce(&dyn RemoteTransport) -> Option<RemoteMsg> + Send>;
@@ -418,7 +428,12 @@ impl RemoteBackend {
     ) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
         let worker_transport = Arc::clone(&transport);
-        thread::spawn(move || worker(worker_transport, rx, events, generation));
+        if let Err(err) = thread::Builder::new()
+            .name("naoi-remote-worker".into())
+            .spawn(move || worker(worker_transport, rx, events, generation))
+        {
+            log_spawn_failure("naoi-remote-worker", &err);
+        }
         Self {
             core: Arc::new(RemoteCore {
                 transport,
@@ -807,6 +822,16 @@ impl RemoteBackend {
     }
 }
 
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "内部错误".to_string()
+    }
+}
+
 fn worker(
     transport: Arc<dyn RemoteTransport>,
     jobs: Receiver<Job>,
@@ -816,7 +841,16 @@ fn worker(
     loop {
         match jobs.recv_timeout(WORKER_TICK) {
             Ok(job) => {
-                if let Some(msg) = job(&*transport)
+                // A panicking job must not take the app down (or stop later jobs): report it
+                // and keep serving the queue.
+                let msg = match panic::catch_unwind(AssertUnwindSafe(|| job(&*transport))) {
+                    Ok(msg) => msg,
+                    Err(payload) => Some(RemoteMsg::JobFailed(format!(
+                        "远程操作出错：{}",
+                        panic_text(payload.as_ref())
+                    ))),
+                };
+                if let Some(msg) = msg
                     && events.send(BackendEvent::Remote { generation, msg }).is_err()
                 {
                     break;
@@ -985,5 +1019,59 @@ mod tests {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    struct NullTransport;
+
+    impl RemoteTransport for NullTransport {
+        fn request(&self, _req: Request) -> Result<Response> {
+            Err(anyhow!("offline"))
+        }
+        fn try_recv_event(&self) -> Option<RemoteEvent> {
+            None
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn disconnect(&self) {}
+    }
+
+    #[test]
+    fn panicking_job_is_reported_and_worker_keeps_running() {
+        let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let (events_tx, events_rx) = mpsc::channel::<BackendEvent>();
+        let handle = thread::spawn(move || worker(Arc::new(NullTransport), jobs_rx, events_tx, 7));
+
+        jobs_tx
+            .send(Box::new(|_| -> Option<RemoteMsg> { panic!("boom") }))
+            .unwrap();
+        jobs_tx
+            .send(Box::new(|_| Some(RemoteMsg::SnapshotsChanged)))
+            .unwrap();
+
+        let first = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match first {
+            BackendEvent::Remote {
+                generation: 7,
+                msg: RemoteMsg::JobFailed(text),
+            } => assert!(text.contains("boom"), "{text}"),
+            _ => panic!("expected JobFailed"),
+        }
+        let second = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            second,
+            BackendEvent::Remote {
+                msg: RemoteMsg::SnapshotsChanged,
+                ..
+            }
+        ));
+
+        drop(jobs_tx);
+        handle.join().unwrap();
     }
 }
