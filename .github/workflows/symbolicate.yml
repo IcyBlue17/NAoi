@@ -1,0 +1,78 @@
+name: Symbolicate macOS crash
+
+# Rebuilds a released tag with the same toolchain and settings, but keeps the symbol table,
+# then turns the addresses of a macOS crash report into function names. The build only
+# matches the shipped app if the UUIDs are equal, which the job checks first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag or commit the crashing app was built from
+        required: true
+        default: v0.1.0
+      toolchain:
+        description: Rust toolchain used for that release
+        required: true
+        default: 1.100.1
+      uuid:
+        description: UUID of naoi-app from the crash report's Binary Images section
+        required: true
+      load_address:
+        description: Load address of naoi-app from the crash report, such as 0x1042c8000
+        required: true
+      addresses:
+        description: Space separated frame addresses to symbolicate
+        required: true
+
+jobs:
+  symbolicate:
+    runs-on: macos-15
+    steps:
+      - name: Checkout the release
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install the release toolchain
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: Build with symbols kept
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+        run: cargo build --release --target aarch64-apple-darwin -p naoi-app
+
+      - name: Compare UUIDs
+        env:
+          EXPECTED_UUID: ${{ inputs.uuid }}
+        run: |
+          BIN=target/aarch64-apple-darwin/release/naoi-app
+          dwarfdump --uuid "$BIN"
+          WANT="$(echo "$EXPECTED_UUID" | tr '[:lower:]' '[:upper:]')"
+          if dwarfdump --uuid "$BIN" | tr '[:lower:]' '[:upper:]' | grep -q "$WANT"; then
+            echo "UUID matches the shipped binary"
+          else
+            echo "::warning::UUID differs from the shipped binary, names below may be off"
+          fi
+
+      - name: Symbolicate
+        env:
+          LOAD_ADDRESS: ${{ inputs.load_address }}
+          ADDRESSES: ${{ inputs.addresses }}
+        run: |
+          BIN=target/aarch64-apple-darwin/release/naoi-app
+          # shellcheck disable=SC2086
+          atos -o "$BIN" -arch arm64 -l "$LOAD_ADDRESS" $ADDRESSES | tee symbols.txt
+
+      - name: Upload the unstripped binary and symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: naoi-app-symbols-${{ inputs.ref }}
+          path: |
+            target/aarch64-apple-darwin/release/naoi-app
+            symbols.txt

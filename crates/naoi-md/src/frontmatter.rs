@@ -445,8 +445,9 @@ fn extract_filename_date_prefix(file_name: &str) -> Option<String> {
     if bytes.len() < 10 {
         return None;
     }
-    let prefix = &stem[..10];
-    let p = prefix.as_bytes();
+    // Check the bytes before slicing: byte 10 of a name such as "自我介绍" is inside a
+    // character, so `&stem[..10]` would panic.
+    let p = &bytes[..10];
     if !(p[0..4].iter().all(u8::is_ascii_digit)
         && p[4] == b'-'
         && p[5..7].iter().all(u8::is_ascii_digit)
@@ -455,6 +456,8 @@ fn extract_filename_date_prefix(file_name: &str) -> Option<String> {
     {
         return None;
     }
+    // All ten bytes are ASCII here, so this slice is on a character boundary.
+    let prefix = &stem[..10];
     let month: u8 = prefix[5..7].parse().ok()?;
     let day: u8 = prefix[8..10].parse().ok()?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
