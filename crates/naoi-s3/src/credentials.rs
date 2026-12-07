@@ -290,6 +290,66 @@ impl CredentialStore for SystemKeyringStore {
     }
 }
 
+/// Profile id whose keys live under the original keyring service, so keys saved by
+/// NAoi 0.3 keep working.
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+/// Hands out a credential store for each bucket profile.
+pub trait CredentialVault: Send + Sync {
+    fn store_for(&self, profile_id: &str) -> Arc<dyn CredentialStore>;
+}
+
+/// Keyring service for `profile_id`.
+pub fn keyring_service_for(profile_id: &str) -> String {
+    if profile_id == DEFAULT_PROFILE_ID || profile_id.trim().is_empty() {
+        DEFAULT_KEYRING_SERVICE.to_string()
+    } else {
+        format!("{DEFAULT_KEYRING_SERVICE}.{profile_id}")
+    }
+}
+
+/// Vault backed by the OS keyring, one keyring service per profile.
+#[derive(Debug, Clone, Default)]
+pub struct SystemCredentialVault {
+    base: SystemKeyringStore,
+}
+
+impl SystemCredentialVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl CredentialVault for SystemCredentialVault {
+    fn store_for(&self, profile_id: &str) -> Arc<dyn CredentialStore> {
+        let mut store = self.base.clone();
+        store.service = keyring_service_for(profile_id);
+        Arc::new(store)
+    }
+}
+
+/// In-memory vault for tests.
+#[derive(Debug, Default)]
+pub struct MemoryCredentialVault {
+    stores: std::sync::Mutex<std::collections::HashMap<String, Arc<MemoryCredentialStore>>>,
+}
+
+impl MemoryCredentialVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl CredentialVault for MemoryCredentialVault {
+    fn store_for(&self, profile_id: &str) -> Arc<dyn CredentialStore> {
+        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        stores
+            .entry(profile_id.to_string())
+            .or_insert_with(|| Arc::new(MemoryCredentialStore::new()))
+            .clone()
+    }
+}
+
 /// Returns the default `CredentialStore` for the current platform.
 pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     Arc::new(SystemKeyringStore::new())
@@ -339,4 +399,32 @@ pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn native_keyring_store() -> Result<(Arc<KeyringCoreStore>, &'static str)> {
     bail!("native keyring store is not supported on this platform")
+}
+
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_keeps_the_original_service() {
+        assert_eq!(
+            keyring_service_for(DEFAULT_PROFILE_ID),
+            DEFAULT_KEYRING_SERVICE
+        );
+        assert_eq!(keyring_service_for("r2"), "io.naoi.s3.r2");
+    }
+
+    #[test]
+    fn memory_vault_separates_profiles() {
+        let vault = MemoryCredentialVault::new();
+        vault
+            .store_for("a")
+            .save(&S3Credentials::new("ak-a", "sk-a"))
+            .unwrap();
+        assert!(vault.store_for("b").load().unwrap().is_none());
+        assert_eq!(
+            vault.store_for("a").load().unwrap().unwrap().access_key_id,
+            "ak-a"
+        );
+    }
 }

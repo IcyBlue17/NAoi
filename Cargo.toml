@@ -3,23 +3,15 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
 gpui-kit = "=0.12.0"
-ropey = "1.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
-unicode-segmentation = "1.12"
-pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
-saphyr = "0.4"
-toml_edit = "0.25"
-similar = { version = "2.7", features = ["unicode"] }
-notify = "9"
-gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "blob-diff", "index", "worktree-mutation", "status", "max-performance"] }
 rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -30,22 +22,16 @@ jiff = "1.1"
 dirs = "6"
 url = "2"
 tempfile = "3"
-ratex-gpui = { version = "0.4", default-features = false }
 keyring-core = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 windows-native-keyring-store = "1"
 zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["rt-async-io-crypto-rust"] }
-syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "html", "regex-fancy"] }
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-base64 = "0.22"
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 [profile.release]
 opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
-# Unwind so a panic on a background thread ends that thread (or one remote job) instead
-# of aborting the whole app; see crash_log.rs and the remote worker in backend.rs.
+# Unwind so a panic on a background thread ends that thread instead
+# of aborting the whole app; see crash_log.rs.
 panic = "unwind"

@@ -48,7 +48,7 @@ SCAN_DIRS = ("crates", ".github", "macos", "scripts")
 SCAN_EXTS = {".rs", ".json", ".md", ".yml", ".yaml", ".sh", ".py", ".plist"}
 
 # Lines in docs/DEVELOPMENT.md Section 0.2 that quote forbidden examples
-DEV_DOC_ALLOW_LINES = {25, 26, 28, 236}
+DEV_DOC_ALLOW_LINES = {27, 28, 30}
 
 
 def strip_allowed_bangs(line: str, suffix: str, line_no: int) -> str:

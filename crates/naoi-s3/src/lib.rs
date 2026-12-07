@@ -1,27 +1,16 @@
 pub mod compress;
 pub mod config;
 pub mod credentials;
-pub mod local;
-pub mod queue;
 pub mod uploader;
 
 pub use compress::{ImageProcessOptions, ProcessedImage, mime_for_extension, process_image};
 pub use config::{
-    ImageConfig, ImageMode, LocalImageConfig, S3Settings, format_object_key, format_object_key_at,
-    normalize_extension, sha256_hex, validate_object_key,
+    DEFAULT_KEY_TEMPLATE, KEY_TEMPLATE_VARS, KeyVars, S3Settings, clean_dir, clean_name,
+    format_object_key, key_with_suffix, normalize_extension, sha256_hex, validate_object_key,
 };
 pub use credentials::{
-    CredentialStore, DEFAULT_KEYRING_SERVICE, MemoryCredentialStore, S3Credentials,
-    SystemKeyringStore, default_credential_store,
+    CredentialStore, CredentialVault, DEFAULT_KEYRING_SERVICE, DEFAULT_PROFILE_ID,
+    MemoryCredentialStore, MemoryCredentialVault, S3Credentials, SystemCredentialVault,
+    SystemKeyringStore, default_credential_store, keyring_service_for,
 };
-pub use local::{SavedLocalImage, save_local_image};
-pub use queue::{
-    BackoffConfig, PendingUpload, QueueWorkerEvent, RetryItemReport, UploadOrQueued, UploadQueue,
-    UploadQueueWorker,
-};
-pub use uploader::{PreparedUpload, S3Uploader, UploadOutcome, UploadState};
-
-/// Returns the crate identifier.
-pub fn crate_name() -> &'static str {
-    "naoi-s3"
-}
+pub use uploader::{PreparedUpload, RemoteObject, S3Uploader, UploadOutcome, UploadState};

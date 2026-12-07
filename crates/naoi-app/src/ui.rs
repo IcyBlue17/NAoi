@@ -40,6 +40,8 @@ pub enum ButtonKind {
     Ghost,
     /// Filled with the accent colour.
     Primary,
+    /// Bordered, red text.
+    Danger,
 }
 
 /// A button with the shared height, padding and text size. Add `on_click`.
@@ -69,17 +71,22 @@ pub fn button(
         .map(|el| match kind {
             ButtonKind::Secondary => el
                 .border_color(p.border)
-                .bg(p.bg_editor)
+                .bg(p.bg_surface)
                 .text_color(p.text)
                 .hover(move |s| s.bg(p.bg_hover)),
             ButtonKind::Ghost => el
                 .border_color(gpui_kit::transparent_black())
                 .text_color(p.text_muted)
                 .hover(move |s| s.bg(p.bg_hover).text_color(p.text)),
+            ButtonKind::Danger => el
+                .border_color(p.danger.alpha(0.5))
+                .bg(p.bg_surface)
+                .text_color(p.danger)
+                .hover(move |s| s.bg(p.danger.alpha(0.08))),
             ButtonKind::Primary => el
                 .border_color(p.accent)
                 .bg(p.accent)
-                .text_color(p.bg_editor)
+                .text_color(p.accent_text)
                 .hover(move |s| s.opacity(0.9)),
         })
         .child(label)
@@ -139,7 +146,7 @@ pub fn input_box(palette: &ResolvedPalette) -> Div {
         .flex()
         .items_center()
         .rounded(px(RADIUS))
-        .bg(palette.bg_editor)
+        .bg(palette.bg_surface)
         .border_1()
         .border_color(palette.border)
         .overflow_hidden()
@@ -219,7 +226,7 @@ pub fn kbd(text: impl Into<SharedString>, palette: &ResolvedPalette) -> Div {
         .rounded(px(3.0))
         .border_1()
         .border_color(palette.border)
-        .bg(palette.bg_editor)
+        .bg(palette.bg_surface)
         .text_size(px(10.5))
         .text_color(palette.text_muted)
         .child(text.into())

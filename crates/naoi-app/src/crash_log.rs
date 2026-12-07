@@ -14,9 +14,9 @@ pub fn panic_log_path() -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        naoi_store::AppDirs::system()
+        crate::settings::AppPaths::system()
             .ok()
-            .map(|d| d.naoi_data_dir().join("panic.log"))
+            .map(|d| d.data_dir.join("panic.log"))
     }
 }
 

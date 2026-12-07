@@ -212,12 +212,7 @@ fn encode_webp(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
             } else {
                 let rgb = other.to_rgb8();
                 encoder
-                    .encode(
-                        rgb.as_raw(),
-                        rgb.width(),
-                        rgb.height(),
-                        WebpColorType::Rgb8,
-                    )
+                    .encode(rgb.as_raw(), rgb.width(), rgb.height(), WebpColorType::Rgb8)
                     .context("failed to encode converted Rgb8 WebP")?;
             }
         }
@@ -258,7 +253,12 @@ fn format_extension(fmt: ImageFormat) -> &'static str {
 
 /// Returns the MIME content-type for a normalized image file extension.
 pub fn mime_for_extension(ext: &str) -> &'static str {
-    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "webp" => "image/webp",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

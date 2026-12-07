@@ -8,14 +8,18 @@ use reqwest::blocking::{Body, Client};
 use rusty_s3::S3Action;
 use serde::{Deserialize, Serialize};
 
-use crate::compress::{mime_for_extension, process_image};
-use crate::config::{S3Settings, normalize_extension, sha256_hex, validate_object_key};
+use crate::compress::process_image;
+use crate::config::{KeyVars, S3Settings, key_with_suffix, sha256_hex, validate_object_key};
 use crate::credentials::CredentialStore;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(300);
 const PROGRESS_CHUNK_BYTES: usize = 16 * 1024;
+/// Metadata header holding the SHA-256 of the uploaded bytes, used to tell whether an
+/// existing object under the same key is the same image.
+const SHA256_META_HEADER: &str = "x-amz-meta-naoi-sha256";
+const MAX_LIST_PAGES: usize = 50;
 
 /// Lifecycle state of an S3 image upload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +46,21 @@ pub struct PreparedUpload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadOutcome {
     pub url: String,
+    pub width: u32,
+    pub height: u32,
     pub object_key: String,
     pub sha256_hex: String,
     pub deduplicated: bool,
     pub size_bytes: usize,
+}
+
+/// One object returned by [`S3Uploader::list_objects`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteObject {
+    pub key: String,
+    pub size_bytes: u64,
+    /// RFC 3339 time as returned by the server, may be empty.
+    pub last_modified: String,
 }
 
 /// S3-compatible object uploader with `HEAD` deduplication and `PUT` progress callbacks.
@@ -93,9 +108,7 @@ impl S3Uploader {
             builder = builder.no_proxy();
         }
 
-        let client = builder
-            .build()
-            .context("failed to build S3 HTTP client")?;
+        let client = builder.build().context("failed to build S3 HTTP client")?;
 
         Ok(Self {
             settings,
@@ -121,17 +134,23 @@ impl S3Uploader {
         &self.credentials
     }
 
-    /// Processes `raw_bytes` (resize and optional WebP conversion) and formats the S3 object key.
-    pub fn prepare_image(&self, raw_bytes: &[u8], original_ext: &str) -> Result<PreparedUpload> {
+    /// Processes `raw_bytes` (resize and optional WebP conversion) and formats the S3
+    /// object key from the original file `name` and the upload folder `dir`.
+    pub fn prepare_image(
+        &self,
+        raw_bytes: &[u8],
+        original_ext: &str,
+        name: &str,
+        dir: &str,
+    ) -> Result<PreparedUpload> {
         let processed = process_image(
             raw_bytes,
             original_ext,
             &self.settings.image_process_options(),
         )?;
         let hash = sha256_hex(&processed.bytes);
-        let object_key = self
-            .settings
-            .format_object_key(&processed.bytes, &processed.extension)?;
+        let vars = KeyVars::now(&processed.bytes, name, dir, &processed.extension);
+        let object_key = self.settings.format_object_key(&vars)?;
 
         Ok(PreparedUpload {
             bytes: processed.bytes,
@@ -144,17 +163,19 @@ impl S3Uploader {
         })
     }
 
-    /// Processes and uploads an image to S3, deduplicating via `HEAD` before `PUT`.
+    /// Processes and uploads an image. See [`Self::upload_prepared`].
     pub fn upload_image<F>(
         &self,
         raw_bytes: &[u8],
         original_ext: &str,
+        name: &str,
+        dir: &str,
         mut on_state: F,
     ) -> Result<UploadOutcome>
     where
         F: FnMut(UploadState),
     {
-        let prepared = match self.prepare_image(raw_bytes, original_ext) {
+        let prepared = match self.prepare_image(raw_bytes, original_ext, name, dir) {
             Ok(p) => p,
             Err(err) => {
                 on_state(UploadState::Failed {
@@ -166,7 +187,9 @@ impl S3Uploader {
         self.upload_prepared(&prepared, on_state)
     }
 
-    /// Uploads a previously prepared payload, deduplicating via `HEAD` before `PUT`.
+    /// Uploads a prepared payload. A `HEAD` first checks the key: if the same bytes are
+    /// already there nothing is sent; if a different file holds the key, the content
+    /// hash is appended to the name instead of overwriting it.
     pub fn upload_prepared<F>(
         &self,
         prepared: &PreparedUpload,
@@ -175,58 +198,165 @@ impl S3Uploader {
     where
         F: FnMut(UploadState),
     {
-        self.upload_object_inner(
+        let mut outcome = self.upload_object_inner(
             &prepared.object_key,
             &prepared.bytes,
             &prepared.content_type,
             &prepared.sha256_hex,
             on_state,
-        )
+        )?;
+        outcome.width = prepared.width;
+        outcome.height = prepared.height;
+        Ok(outcome)
     }
 
-    /// Uploads raw bytes directly to `object_key`, deduplicating via `HEAD` before `PUT`.
-    pub fn upload_object<F>(
-        &self,
-        object_key: &str,
-        bytes: &[u8],
-        content_type: &str,
-        mut on_state: F,
-    ) -> Result<UploadOutcome>
-    where
-        F: FnMut(UploadState),
-    {
-        let hash = sha256_hex(bytes);
-        let ct = if content_type.trim().is_empty() {
-            let ext = object_key
-                .rsplit('.')
-                .next()
-                .map(normalize_extension)
-                .unwrap_or_default();
-            mime_for_extension(&ext)
-        } else {
-            content_type
-        };
-        if let Err(err) = validate_object_key(object_key) {
-            on_state(UploadState::Failed {
-                error: err.to_string(),
-            });
-            return Err(err);
+    fn signing_credentials(&self) -> Result<rusty_s3::Credentials> {
+        match self.credentials.load()? {
+            Some(c) if !c.is_empty() => Ok(c.to_rusty_s3()),
+            _ => bail!("还没有填写这个存储的 Access Key"),
         }
-        self.upload_object_inner(object_key, bytes, ct, &hash, on_state)
     }
 
-    pub(crate) fn upload_object_with_hash<F>(
+    /// Lists objects under `prefix`, newest first. Stops after a few thousand keys.
+    pub fn list_objects(&self, prefix: &str) -> Result<Vec<RemoteObject>> {
+        let bucket = self.settings.bucket()?;
+        let creds = self.signing_credentials()?;
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let mut action = bucket.list_objects_v2(Some(&creds));
+            if !prefix.is_empty() {
+                action.with_prefix(prefix);
+            }
+            if let Some(t) = token.as_deref() {
+                action.with_continuation_token(t);
+            }
+            let url = action.sign(self.presign_ttl);
+            let resp = self
+                .client
+                .get(url)
+                .send()
+                .context("S3 list request failed")?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                bail!("S3 list returned HTTP {status}: {}", snippet(&body));
+            }
+            let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&body)
+                .map_err(|err| anyhow::anyhow!("could not parse S3 list response: {err}"))?;
+            out.extend(parsed.contents.into_iter().map(|c| RemoteObject {
+                key: c.key,
+                size_bytes: c.size.unwrap_or(0),
+                last_modified: c.last_modified.unwrap_or_default(),
+            }));
+            match parsed.next_continuation_token {
+                Some(next) if !next.is_empty() => token = Some(next),
+                _ => break,
+            }
+        }
+        out.sort_by(|a, b| {
+            b.last_modified
+                .cmp(&a.last_modified)
+                .then(a.key.cmp(&b.key))
+        });
+        Ok(out)
+    }
+
+    /// Deletes one object.
+    pub fn delete_object(&self, key: &str) -> Result<()> {
+        let clean_key = validate_object_key(key)?;
+        let bucket = self.settings.bucket()?;
+        let creds = self.signing_credentials()?;
+        let url = bucket
+            .delete_object(Some(&creds), &clean_key)
+            .sign(self.presign_ttl);
+        let resp = self
+            .client
+            .delete(url)
+            .send()
+            .context("S3 DELETE request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            bail!("S3 DELETE returned HTTP {status}: {}", snippet(&body));
+        }
+        Ok(())
+    }
+
+    /// Downloads one object, refusing anything larger than `max_bytes`.
+    pub fn get_object(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let clean_key = validate_object_key(key)?;
+        let bucket = self.settings.bucket()?;
+        let creds = self.signing_credentials()?;
+        let url = bucket
+            .get_object(Some(&creds), &clean_key)
+            .sign(self.presign_ttl);
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .context("S3 GET request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("S3 GET returned HTTP {status}");
+        }
+        if resp.content_length().is_some_and(|len| len > max_bytes) {
+            bail!("object is larger than {max_bytes} bytes");
+        }
+        let mut out = Vec::new();
+        resp.take(max_bytes + 1)
+            .read_to_end(&mut out)
+            .context("failed to read S3 object")?;
+        if out.len() as u64 > max_bytes {
+            bail!("object is larger than {max_bytes} bytes");
+        }
+        Ok(out)
+    }
+
+    /// Checks that the bucket can be listed with the saved keys.
+    pub fn test_connection(&self) -> Result<()> {
+        let bucket = self.settings.bucket()?;
+        let creds = self.signing_credentials()?;
+        let mut action = bucket.list_objects_v2(Some(&creds));
+        action.with_max_keys(1);
+        let url = action.sign(self.presign_ttl);
+        let resp = self.client.get(url).send().context("无法连接到 S3")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            bail!("S3 返回 HTTP {status}: {}", snippet(&body));
+        }
+        Ok(())
+    }
+
+    /// Looks up `key`: `None` when free, `Some(sha)` when taken (`sha` empty if the
+    /// object carries no NAoi hash).
+    fn head_existing(
         &self,
-        object_key: &str,
-        bytes: &[u8],
-        content_type: &str,
-        sha256_hex: &str,
-        on_state: F,
-    ) -> Result<UploadOutcome>
-    where
-        F: FnMut(UploadState),
-    {
-        self.upload_object_inner(object_key, bytes, content_type, sha256_hex, on_state)
+        bucket: &rusty_s3::Bucket,
+        creds: &rusty_s3::Credentials,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let head_url = bucket.head_object(Some(creds), key).sign(self.presign_ttl);
+        let resp = self
+            .client
+            .head(head_url)
+            .send()
+            .map_err(|err| anyhow::anyhow!("S3 HEAD request failed: {err}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            let sha = resp
+                .headers()
+                .get(SHA256_META_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            return Ok(Some(sha));
+        }
+        if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
+            return Ok(None);
+        }
+        bail!("S3 HEAD returned unexpected status: {status}")
     }
 
     fn upload_object_inner<F>(
@@ -270,15 +400,8 @@ impl S3Uploader {
             }
         };
 
-        let s3_creds = match self.credentials.load() {
-            Ok(Some(c)) if !c.is_empty() => c.to_rusty_s3(),
-            Ok(_) => {
-                let err = anyhow::anyhow!("S3 credentials are not configured in keyring");
-                on_state(UploadState::Failed {
-                    error: err.to_string(),
-                });
-                return Err(err);
-            }
+        let s3_creds = match self.signing_credentials() {
+            Ok(c) => c,
             Err(err) => {
                 on_state(UploadState::Failed {
                     error: err.to_string(),
@@ -289,43 +412,66 @@ impl S3Uploader {
 
         on_state(UploadState::Queued);
 
-        // Deduplication check via signed HEAD request.
-        let head_action = bucket.head_object(Some(&s3_creds), &clean_key);
-        let head_url = head_action.sign(self.presign_ttl);
-        let head_resp = match self.client.head(head_url).send() {
-            Ok(resp) => resp,
-            Err(err) => {
-                let msg = format!("S3 HEAD request failed: {err}");
-                on_state(UploadState::Failed { error: msg.clone() });
-                bail!("{msg}");
+        let content_addressed = self.settings.key_is_content_addressed();
+        let mut clean_key = clean_key;
+        let mut public_url = public_url;
+        let mut renamed = false;
+        loop {
+            match self.head_existing(&bucket, &s3_creds, &clean_key) {
+                Ok(None) => break,
+                Ok(Some(existing)) => {
+                    let same = existing == sha256_hex || (existing.is_empty() && content_addressed);
+                    if same {
+                        on_state(UploadState::Uploaded {
+                            url: public_url.clone(),
+                        });
+                        return Ok(UploadOutcome {
+                            url: public_url,
+                            width: 0,
+                            height: 0,
+                            object_key: clean_key,
+                            sha256_hex: sha256_hex.to_string(),
+                            deduplicated: true,
+                            size_bytes: bytes.len(),
+                        });
+                    }
+                    if renamed {
+                        let msg = format!("{clean_key} 已被另一个文件占用");
+                        on_state(UploadState::Failed { error: msg.clone() });
+                        bail!("{msg}");
+                    }
+                    renamed = true;
+                    let hash8: String = sha256_hex.chars().take(8).collect();
+                    clean_key = key_with_suffix(&clean_key, &hash8);
+                    public_url = match self.settings.public_url(&clean_key) {
+                        Ok(u) => u,
+                        Err(err) => {
+                            on_state(UploadState::Failed {
+                                error: err.to_string(),
+                            });
+                            return Err(err);
+                        }
+                    };
+                }
+                Err(err) => {
+                    on_state(UploadState::Failed {
+                        error: err.to_string(),
+                    });
+                    return Err(err);
+                }
             }
-        };
-
-        let head_status = head_resp.status();
-        if head_status.is_success() {
-            on_state(UploadState::Uploaded {
-                url: public_url.clone(),
-            });
-            return Ok(UploadOutcome {
-                url: public_url,
-                object_key: clean_key,
-                sha256_hex: sha256_hex.to_string(),
-                deduplicated: true,
-                size_bytes: bytes.len(),
-            });
-        }
-
-        if head_status != StatusCode::NOT_FOUND && head_status != StatusCode::FORBIDDEN {
-            let msg = format!("S3 HEAD returned unexpected status: {head_status}");
-            on_state(UploadState::Failed { error: msg.clone() });
-            bail!("{msg}");
         }
 
         // Signed PUT with streaming upload progress.
         on_state(UploadState::Uploading { percent: 0 });
 
         let mut put_action = bucket.put_object(Some(&s3_creds), &clean_key);
-        put_action.headers_mut().insert("content-type", content_type);
+        put_action
+            .headers_mut()
+            .insert("content-type", content_type);
+        put_action
+            .headers_mut()
+            .insert(SHA256_META_HEADER, sha256_hex.to_string());
         let put_url = put_action.sign(self.presign_ttl);
 
         let size_bytes = bytes.len();
@@ -339,7 +485,8 @@ impl S3Uploader {
                 let reader = ProgressReader::new(owned_bytes, tx);
                 let mut req = client
                     .put(put_url)
-                    .header(reqwest::header::CONTENT_TYPE, content_type);
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .header(SHA256_META_HEADER, sha256_hex);
                 if size_bytes == 0 {
                     req = req.header(reqwest::header::CONTENT_LENGTH, 0);
                 } else {
@@ -401,6 +548,8 @@ impl S3Uploader {
 
         Ok(UploadOutcome {
             url: public_url,
+            width: 0,
+            height: 0,
             object_key: clean_key,
             sha256_hex: sha256_hex.to_string(),
             deduplicated: false,
@@ -452,6 +601,10 @@ impl Read for ProgressReader {
         }
         Ok(n)
     }
+}
+
+fn snippet(body: &str) -> String {
+    body.trim().chars().take(200).collect()
 }
 
 fn is_loopback_endpoint(endpoint: &str) -> bool {

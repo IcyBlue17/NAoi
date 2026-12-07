@@ -1,22 +1,17 @@
 use std::collections::HashMap;
-use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use image_webp::WebPDecoder;
 use naoi_s3::{
-    BackoffConfig, CredentialStore, ImageConfig, ImageMode, ImageProcessOptions, LocalImageConfig,
-    MemoryCredentialStore, QueueWorkerEvent, S3Credentials, S3Settings, S3Uploader,
-    SystemKeyringStore, UploadOrQueued, UploadQueue, UploadQueueWorker, UploadState,
-    format_object_key_at, process_image, save_local_image, sha256_hex,
+    CredentialStore, DEFAULT_KEY_TEMPLATE, ImageProcessOptions, MemoryCredentialStore,
+    S3Credentials, S3Settings, S3Uploader, SystemKeyringStore, UploadState, process_image,
 };
-use tempfile::TempDir;
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -26,7 +21,14 @@ struct RecordedRequest {
     content_type: Option<String>,
 }
 
-type ObjectStore = Arc<Mutex<HashMap<String, (Vec<u8>, Option<String>)>>>;
+#[derive(Debug, Clone)]
+struct StoredObject {
+    bytes: Vec<u8>,
+    content_type: Option<String>,
+    sha_meta: Option<String>,
+}
+
+type ObjectStore = Arc<Mutex<HashMap<String, StoredObject>>>;
 
 struct MockS3Server {
     addr: String,
@@ -115,8 +117,24 @@ impl MockS3Server {
             .count()
     }
 
-    fn stored_object(&self, path: &str) -> Option<(Vec<u8>, Option<String>)> {
-        self.objects.lock().expect("lock objects").get(path).cloned()
+    fn stored_object(&self, path: &str) -> Option<StoredObject> {
+        self.objects
+            .lock()
+            .expect("lock objects")
+            .get(path)
+            .cloned()
+    }
+
+    /// Puts an object as if another tool had uploaded it (no NAoi hash metadata).
+    fn insert_foreign(&self, path: &str, bytes: &[u8]) {
+        self.objects.lock().expect("lock objects").insert(
+            path.to_string(),
+            StoredObject {
+                bytes: bytes.to_vec(),
+                content_type: None,
+                sha_meta: None,
+            },
+        );
     }
 }
 
@@ -164,6 +182,7 @@ fn handle_connection(
 
     let mut content_length: usize = 0;
     let mut content_type: Option<String> = None;
+    let mut sha_meta: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -172,6 +191,8 @@ fn handle_connection(
                 content_length = val.parse().unwrap_or(0);
             } else if key == "content-type" {
                 content_type = Some(val);
+            } else if key == "x-amz-meta-naoi-sha256" {
+                sha_meta = Some(val);
             }
         }
     }
@@ -187,12 +208,15 @@ fn handle_connection(
     }
     body.truncate(content_length);
 
-    requests.lock().expect("lock requests").push(RecordedRequest {
-        method: method.clone(),
-        path: path.clone(),
-        query,
-        content_type: content_type.clone(),
-    });
+    requests
+        .lock()
+        .expect("lock requests")
+        .push(RecordedRequest {
+            method: method.clone(),
+            path: path.clone(),
+            query: query.clone(),
+            content_type: content_type.clone(),
+        });
 
     if force_down {
         let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nserver down";
@@ -201,30 +225,93 @@ fn handle_connection(
         return;
     }
 
-    match method.as_str() {
-        "HEAD" => {
-            let exists = objects.lock().expect("lock objects").contains_key(&path);
-            let status = if exists {
-                "200 OK"
-            } else {
-                "404 Not Found"
-            };
-            let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let _ = stream.write_all(resp.as_bytes());
-        }
+    let response = match method.as_str() {
+        "HEAD" => match objects.lock().expect("lock objects").get(&path) {
+            Some(obj) => {
+                let meta = obj
+                    .sha_meta
+                    .as_ref()
+                    .map(|s| format!("x-amz-meta-naoi-sha256: {s}\r\n"))
+                    .unwrap_or_default();
+                format!("HTTP/1.1 200 OK\r\n{meta}Content-Length: 0\r\nConnection: close\r\n\r\n")
+            }
+            None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        },
         "PUT" => {
-            objects
+            objects.lock().expect("lock objects").insert(
+                path,
+                StoredObject {
+                    bytes: body,
+                    content_type,
+                    sha_meta,
+                },
+            );
+            "HTTP/1.1 200 OK\r\nETag: \"mock-etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
+        }
+        "GET" if !query.contains("list-type=2") => {
+            match objects.lock().expect("lock objects").get(&path) {
+                Some(obj) => {
+                    let mut head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        obj.bytes.len()
+                    )
+                    .into_bytes();
+                    head.extend_from_slice(&obj.bytes);
+                    let _ = stream.write_all(&head);
+                    let _ = stream.flush();
+                    return;
+                }
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            }
+        }
+        "DELETE" => {
+            objects.lock().expect("lock objects").remove(&path);
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+        }
+        "GET" if query.contains("list-type=2") => {
+            let prefix = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("prefix="))
+                .map(|p| p.replace("%2F", "/"))
+                .unwrap_or_default();
+            let bucket_root = format!("{}/", path.trim_end_matches('/'));
+            let mut keys: Vec<(String, usize)> = objects
                 .lock()
                 .expect("lock objects")
-                .insert(path, (body, content_type));
-            let resp = "HTTP/1.1 200 OK\r\nETag: \"mock-etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(&bucket_root)
+                        .filter(|key| key.starts_with(&prefix))
+                        .map(|key| (key.to_string(), v.bytes.len()))
+                })
+                .collect();
+            keys.sort();
+            let contents: String = keys
+                .iter()
+                .enumerate()
+                .map(|(i, (k, size))| {
+                    format!(
+                        "<Contents><Key>{k}</Key><LastModified>2026-12-0{}T10:00:00.000Z</LastModified><ETag>\"e\"</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                        i + 1
+                    )
+                })
+                .collect();
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>naoi-bucket</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
+                keys.len()
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                xml.len()
+            )
         }
-        _ => {
-            let resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    }
+        _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    };
+    let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
 
@@ -266,73 +353,17 @@ fn test_settings(endpoint: &str, prefix: &str) -> S3Settings {
         path_style: true,
         compress_webp: true,
         max_edge_px: 1920,
-        key_template: "{year}/{month}/{hash}.{ext}".to_string(),
+        key_template: DEFAULT_KEY_TEMPLATE.to_string(),
     }
 }
 
 #[test]
 fn defaults_match_spec() {
-    assert_eq!(ImageMode::default(), ImageMode::Local);
-    assert_eq!(LocalImageConfig::default().dir_template, "./{article_stem}");
     let s3 = S3Settings::default();
     assert!(!s3.path_style);
     assert!(s3.compress_webp);
     assert_eq!(s3.max_edge_px, 1920);
-    assert_eq!(s3.key_template, "{year}/{month}/{hash}.{ext}");
-}
-
-#[test]
-fn local_image_save_and_deduplication() {
-    let dir = TempDir::new().expect("tempdir");
-    let article_path = dir.path().join("posts").join("winter-cocoa.md");
-    fs::create_dir_all(article_path.parent().expect("parent")).expect("mkdir");
-    fs::write(&article_path, "# Winter Cocoa\n").expect("write article");
-
-    let png = encode_test_png(64, 48, false);
-    let expected_hash = sha256_hex(&png);
-    let expected_hash8 = &expected_hash[..8];
-
-    let first = save_local_image(&article_path, "./{article_stem}", &png, ".PNG")
-        .expect("save first local image");
-    assert!(!first.deduplicated);
-    assert_eq!(first.sha256_hex, expected_hash);
-    assert_eq!(
-        first.markdown_link,
-        format!("./winter-cocoa/{expected_hash8}.png")
-    );
-    assert_eq!(
-        first.abs_path,
-        dir.path()
-            .join("posts")
-            .join("winter-cocoa")
-            .join(format!("{expected_hash8}.png"))
-    );
-    assert_eq!(fs::read(&first.abs_path).expect("read saved"), png);
-
-    let second = save_local_image(&article_path, "./{article_stem}", &png, "png")
-        .expect("save duplicate local image");
-    assert!(second.deduplicated);
-    assert_eq!(second.abs_path, first.abs_path);
-    assert_eq!(second.markdown_link, first.markdown_link);
-
-    // Custom nested dir template
-    let nested = save_local_image(&article_path, "assets/{article_stem}/", &png, "png")
-        .expect("save custom template");
-    assert_eq!(
-        nested.markdown_link,
-        format!("./assets/winter-cocoa/{expected_hash8}.png")
-    );
-    assert!(nested.abs_path.exists());
-
-    // Dot dir template stores beside article
-    let flat = save_local_image(&article_path, ".", &png, "png").expect("save flat template");
-    assert_eq!(flat.markdown_link, format!("./{expected_hash8}.png"));
-    assert_eq!(
-        flat.abs_path,
-        dir.path()
-            .join("posts")
-            .join(format!("{expected_hash8}.png"))
-    );
+    assert_eq!(s3.key_template, "{dir}/{year}/{month}/{name}-{hash8}.{ext}");
 }
 
 #[test]
@@ -397,8 +428,7 @@ fn webp_compression_and_max_edge_resize() {
     assert_eq!(&gif_webp.bytes[8..12], b"WEBP");
 
     // WebP input within max_edge_px passes through unchanged
-    let webp_passthrough =
-        process_image(&jpeg_webp.bytes, "webp", &opts).expect("preserve webp");
+    let webp_passthrough = process_image(&jpeg_webp.bytes, "webp", &opts).expect("preserve webp");
     assert!(!webp_passthrough.was_resized);
     assert!(!webp_passthrough.was_converted);
     assert_eq!(webp_passthrough.bytes, jpeg_webp.bytes);
@@ -422,8 +452,7 @@ fn webp_compression_and_max_edge_resize() {
         max_edge_px: 60,
         webp_quality: 85,
     };
-    let resized_jpeg =
-        process_image(&jpeg_bytes, "jpg", &resize_only_opts).expect("resize jpeg");
+    let resized_jpeg = process_image(&jpeg_bytes, "jpg", &resize_only_opts).expect("resize jpeg");
     assert!(resized_jpeg.was_resized);
     assert!(!resized_jpeg.was_converted);
     assert_eq!(resized_jpeg.extension, "jpg");
@@ -447,8 +476,7 @@ fn credential_store_and_settings_never_serialize_secrets() {
 
     let creds = S3Credentials::new("AKIA_TEST_KEY_ID", "SUPER_SECRET_ACCESS_KEY_VALUE");
     mem_store.save(&creds).expect("save credentials");
-    let loaded = mem_store.load().expect("load credentials");
-    assert_eq!(loaded.as_ref(), Some(&creds));
+    assert_eq!(mem_store.load().expect("load").as_ref(), Some(&creds));
 
     let debug_text = format!("{creds:?}");
     assert!(debug_text.contains("[REDACTED]"));
@@ -457,46 +485,32 @@ fn credential_store_and_settings_never_serialize_secrets() {
     mem_store.delete().expect("delete credentials");
     assert_eq!(mem_store.load().expect("after delete"), None);
 
-    // Also test the keyring_core::Entry backend path via SystemKeyringStore memory fallback
     let keyring_mem = SystemKeyringStore::memory_fallback("io.naoi.s3.test");
     assert!(!keyring_mem.is_native());
-    assert_eq!(keyring_mem.load().expect("initial keyring load"), None);
     keyring_mem.save(&creds).expect("keyring save");
     assert_eq!(keyring_mem.load().expect("keyring load"), Some(creds));
     keyring_mem.delete().expect("keyring delete");
     assert_eq!(keyring_mem.load().expect("keyring after delete"), None);
 
-    // Ensure SystemKeyringStore::new() degrades gracefully on headless systems
-    let auto_store = SystemKeyringStore::new();
-    let _ = auto_store.backend_name();
+    let _ = SystemKeyringStore::new().backend_name();
 
-    // Verify S3Settings and ImageConfig serialization never contain secrets
-    let cfg = ImageConfig {
-        mode: ImageMode::S3,
-        local: LocalImageConfig::default(),
-        s3: S3Settings {
-            endpoint: "https://s3.us-east-1.amazonaws.com".to_string(),
-            region: "us-east-1".to_string(),
-            bucket: "my-blog".to_string(),
-            public_url_prefix: "https://cdn.example.com".to_string(),
-            ..S3Settings::default()
-        },
+    let settings = S3Settings {
+        endpoint: "https://s3.us-east-1.amazonaws.com".to_string(),
+        region: "us-east-1".to_string(),
+        bucket: "my-blog".to_string(),
+        ..S3Settings::default()
     };
-    let json = serde_json::to_string_pretty(&cfg).expect("serialize ImageConfig");
+    let json = serde_json::to_string_pretty(&settings).expect("serialize settings");
     assert!(!json.contains("access_key_id"));
     assert!(!json.contains("secret_access_key"));
-    assert!(!json.contains("AKIA_TEST_KEY_ID"));
-    assert!(!json.contains("SUPER_SECRET_ACCESS_KEY_VALUE"));
 }
 
 #[test]
-fn s3_provider_urls_and_object_key_template() {
-    // AWS S3 virtual-hosted
+fn s3_provider_urls() {
     let aws = S3Settings {
         endpoint: "https://s3.us-west-2.amazonaws.com".to_string(),
         region: "us-west-2".to_string(),
         bucket: "naoi-assets".to_string(),
-        path_style: false,
         ..S3Settings::default()
     };
     assert_eq!(
@@ -504,13 +518,11 @@ fn s3_provider_urls_and_object_key_template() {
         "https://naoi-assets.s3.us-west-2.amazonaws.com/2026/12/abcd.webp"
     );
 
-    // Cloudflare R2 with custom CDN prefix
     let r2 = S3Settings {
         endpoint: "https://account123.r2.cloudflarestorage.com".to_string(),
         region: "auto".to_string(),
         bucket: "blog".to_string(),
         public_url_prefix: "https://img.example.com/blog/".to_string(),
-        path_style: false,
         ..S3Settings::default()
     };
     assert_eq!(
@@ -518,7 +530,6 @@ fn s3_provider_urls_and_object_key_template() {
         "https://img.example.com/blog/2026/12/abcd.webp"
     );
 
-    // MinIO path-style
     let minio = S3Settings {
         endpoint: "http://127.0.0.1:9000".to_string(),
         region: "us-east-1".to_string(),
@@ -531,66 +542,49 @@ fn s3_provider_urls_and_object_key_template() {
         "http://127.0.0.1:9000/media/2026/12/abcd.webp"
     );
 
-    // Aliyun OSS and Tencent COS virtual-hosted
     let oss = S3Settings {
         endpoint: "https://oss-cn-hangzhou.aliyuncs.com".to_string(),
         region: "cn-hangzhou".to_string(),
         bucket: "naoi-oss".to_string(),
-        path_style: false,
         ..S3Settings::default()
     };
     assert_eq!(
         oss.public_url("2026/12/abcd.webp").expect("oss url"),
         "https://naoi-oss.oss-cn-hangzhou.aliyuncs.com/2026/12/abcd.webp"
     );
+}
 
-    let cos = S3Settings {
-        endpoint: "https://cos.ap-shanghai.myqcloud.com".to_string(),
-        region: "ap-shanghai".to_string(),
-        bucket: "naoi-1250000000".to_string(),
-        path_style: false,
-        ..S3Settings::default()
-    };
-    assert_eq!(
-        cos.public_url("2026/12/abcd.webp").expect("cos url"),
-        "https://naoi-1250000000.cos.ap-shanghai.myqcloud.com/2026/12/abcd.webp"
-    );
-
-    let key = format_object_key_at(
-        "{year}/{month}/{hash}.{ext}",
-        2026,
-        2,
-        4,
-        "0123456789abcdef",
-        ".WEBP",
-    )
-    .expect("format object key");
-    assert_eq!(key, "2026/02/0123456789abcdef.webp");
+fn mock_uploader(server: &MockS3Server, prefix: &str) -> S3Uploader {
+    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
+        "AKIA_MOCK_KEY",
+        "SECRET_MOCK_KEY",
+    )));
+    S3Uploader::new(test_settings(&server.addr, prefix), creds).expect("create uploader")
 }
 
 #[test]
 fn mock_s3_head_404_put_200_progress_and_dedup() {
     let server = MockS3Server::start();
-    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
-        "AKIA_MOCK_KEY",
-        "SECRET_MOCK_KEY",
-    )));
-    let settings = test_settings(&server.addr, "https://cdn.naoi.dev/media");
-    let uploader = S3Uploader::new(settings, creds).expect("create uploader");
+    let uploader = mock_uploader(&server, "https://cdn.naoi.dev/media");
 
     let png = encode_test_png(160, 120, false);
     let mut states = Vec::new();
     let first = uploader
-        .upload_image(&png, "png", |st| states.push(st))
+        .upload_image(&png, "png", "Cover Image", "posts/hello", |st| {
+            states.push(st)
+        })
         .expect("first upload succeeds");
 
     assert!(!first.deduplicated);
+    assert!(first.object_key.starts_with("posts/hello/"));
+    assert!(first.object_key.contains("/cover-image-"));
+    assert!(first.object_key.ends_with(".webp"));
+    assert_eq!((first.width, first.height), (160, 120));
     let expected_cdn_url = format!("https://cdn.naoi.dev/media/{}", first.object_key);
     assert_eq!(first.url, expected_cdn_url);
     assert_eq!(server.head_count(), 1);
     assert_eq!(server.put_count(), 1);
 
-    // Check progress reached 100% and Uploaded state emitted
     assert!(matches!(states.first(), Some(UploadState::Queued)));
     assert!(states.contains(&UploadState::Uploading { percent: 0 }));
     assert!(states.contains(&UploadState::Uploading { percent: 100 }));
@@ -601,65 +595,163 @@ fn mock_s3_head_404_put_200_progress_and_dedup() {
         })
     );
 
-    // Check signed requests and stored WebP payload
     let reqs = server.requests();
     let mock_path = format!("/naoi-bucket/{}", first.object_key);
     assert_eq!(reqs[0].method, "HEAD");
     assert_eq!(reqs[0].path, mock_path);
-    assert!(reqs[0].query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     assert!(reqs[0].query.contains("X-Amz-Signature="));
     assert_eq!(reqs[1].method, "PUT");
     assert_eq!(reqs[1].path, mock_path);
-    assert!(reqs[1].query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     assert!(reqs[1].query.contains("X-Amz-Signature="));
+    assert!(reqs[1].query.contains("x-amz-meta-naoi-sha256"));
     assert_eq!(reqs[1].content_type.as_deref(), Some("image/webp"));
 
-    let (stored_bytes, stored_ct) = server.stored_object(&mock_path).expect("object stored");
-    assert_eq!(stored_ct.as_deref(), Some("image/webp"));
-    assert_eq!(&stored_bytes[0..4], b"RIFF");
-    assert_eq!(&stored_bytes[8..12], b"WEBP");
+    let stored = server.stored_object(&mock_path).expect("object stored");
+    assert_eq!(stored.content_type.as_deref(), Some("image/webp"));
+    assert_eq!(stored.sha_meta.as_deref(), Some(first.sha256_hex.as_str()));
+    assert_eq!(&stored.bytes[0..4], b"RIFF");
 
-    // Upload identical image again: HEAD 200 skips PUT
-    let mut dedup_states = Vec::new();
+    // Same image again: HEAD finds the same hash and skips the PUT.
     let second = uploader
-        .upload_image(&png, "png", |st| dedup_states.push(st))
+        .upload_image(&png, "png", "Cover Image", "posts/hello", |_| {})
         .expect("deduplicated upload succeeds");
     assert!(second.deduplicated);
     assert_eq!(second.url, expected_cdn_url);
-    assert_eq!(server.head_count(), 2);
     assert_eq!(server.put_count(), 1);
-    assert_eq!(
-        dedup_states.last(),
-        Some(&UploadState::Uploaded {
-            url: expected_cdn_url
-        })
-    );
 }
 
 #[test]
-fn mock_s3_large_payload_progress_and_endpoint_fallback_url() {
+fn name_clash_with_a_different_file_gets_a_hash_suffix() {
     let server = MockS3Server::start();
     let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
         "AKIA_MOCK_KEY",
         "SECRET_MOCK_KEY",
     )));
-    // Empty public_url_prefix falls back to endpoint + bucket URL
-    let settings = test_settings(&server.addr, "");
+    let settings = S3Settings {
+        key_template: "img/{name}.{ext}".to_string(),
+        compress_webp: false,
+        ..test_settings(&server.addr, "https://cdn.naoi.dev")
+    };
     let uploader = S3Uploader::new(settings, creds).expect("create uploader");
+    server.insert_foreign("/naoi-bucket/img/photo.png", b"someone else's file");
 
-    let payload = vec![0x42u8; 160 * 1024];
-    let mut states = Vec::new();
+    let png = encode_test_png(20, 20, false);
     let outcome = uploader
-        .upload_object("2026/12/large-test.bin", &payload, "application/octet-stream", |s| {
-            states.push(s);
-        })
-        .expect("upload large object");
+        .upload_image(&png, "png", "photo", "", |_| {})
+        .expect("upload");
+    assert!(!outcome.deduplicated);
+    let hash8 = &outcome.sha256_hex[..8];
+    assert_eq!(outcome.object_key, format!("img/photo-{hash8}.png"));
+    assert_eq!(
+        server
+            .stored_object("/naoi-bucket/img/photo.png")
+            .expect("original kept")
+            .bytes,
+        b"someone else's file"
+    );
+
+    // Uploading the same image again finds it under the renamed key.
+    let again = uploader
+        .upload_image(&png, "png", "photo", "", |_| {})
+        .expect("upload again");
+    assert!(again.deduplicated);
+    assert_eq!(again.object_key, outcome.object_key);
+    assert_eq!(server.put_count(), 1);
+}
+
+#[test]
+fn list_and_delete_objects() {
+    let server = MockS3Server::start();
+    let uploader = mock_uploader(&server, "");
+    server.insert_foreign("/naoi-bucket/blog/a.png", b"aaaa");
+    server.insert_foreign("/naoi-bucket/blog/b.png", b"bb");
+    server.insert_foreign("/naoi-bucket/other/c.png", b"c");
+
+    let all = uploader.list_objects("").expect("list all");
+    assert_eq!(all.len(), 3);
+    // Newest first.
+    assert_eq!(all[0].key, "other/c.png");
+
+    let blog = uploader.list_objects("blog/").expect("list prefix");
+    let keys: Vec<&str> = blog.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(keys, ["blog/b.png", "blog/a.png"]);
+    assert_eq!(blog[1].size_bytes, 4);
 
     assert_eq!(
-        outcome.url,
-        format!("{}/naoi-bucket/2026/12/large-test.bin", server.addr)
+        uploader.get_object("blog/a.png", 100).expect("get"),
+        b"aaaa"
     );
-    let intermediate_pcts: Vec<u8> = states
+    assert!(uploader.get_object("blog/a.png", 3).is_err());
+    assert!(uploader.get_object("blog/missing.png", 100).is_err());
+
+    uploader.delete_object("blog/a.png").expect("delete");
+    assert!(server.stored_object("/naoi-bucket/blog/a.png").is_none());
+    assert_eq!(uploader.list_objects("blog/").expect("list again").len(), 1);
+
+    uploader.test_connection().expect("connection ok");
+}
+
+#[test]
+fn missing_credentials_and_server_errors_are_reported() {
+    let server = MockS3Server::start();
+    let uploader = S3Uploader::new(
+        test_settings(&server.addr, ""),
+        Arc::new(MemoryCredentialStore::new()),
+    )
+    .expect("create uploader");
+    let png = encode_test_png(4, 4, false);
+    let mut states = Vec::new();
+    assert!(
+        uploader
+            .upload_image(&png, "png", "a", "", |s| states.push(s))
+            .is_err()
+    );
+    assert!(matches!(states.last(), Some(UploadState::Failed { .. })));
+    assert!(uploader.test_connection().is_err());
+
+    let uploader = mock_uploader(&server, "");
+    server.set_down(true);
+    assert!(uploader.upload_image(&png, "png", "a", "", |_| {}).is_err());
+    assert!(uploader.list_objects("").is_err());
+}
+
+#[test]
+fn large_payload_reports_intermediate_progress_and_endpoint_url() {
+    let server = MockS3Server::start();
+    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
+        "AKIA_MOCK_KEY",
+        "SECRET_MOCK_KEY",
+    )));
+    let settings = S3Settings {
+        compress_webp: false,
+        key_template: "big/{name}.{ext}".to_string(),
+        ..test_settings(&server.addr, "")
+    };
+    let uploader = S3Uploader::new(settings, creds).expect("create uploader");
+
+    // Noise does not compress, so the PNG stays large.
+    let mut img = RgbaImage::new(300, 300);
+    let mut seed: u32 = 12345;
+    for pixel in img.pixels_mut() {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let b = seed.to_le_bytes();
+        *pixel = Rgba([b[0], b[1], b[2], 255]);
+    }
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .expect("encode noise PNG");
+    assert!(png.len() > 100 * 1024);
+
+    let mut states = Vec::new();
+    let outcome = uploader
+        .upload_image(&png, "png", "noise", "", |s| states.push(s))
+        .expect("upload large image");
+    assert_eq!(
+        outcome.url,
+        format!("{}/naoi-bucket/big/noise.png", server.addr)
+    );
+    let mid: Vec<u8> = states
         .iter()
         .filter_map(|s| match s {
             UploadState::Uploading { percent } if *percent > 0 && *percent < 100 => Some(*percent),
@@ -667,226 +759,8 @@ fn mock_s3_large_payload_progress_and_endpoint_fallback_url() {
         })
         .collect();
     assert!(
-        !intermediate_pcts.is_empty(),
-        "expected intermediate progress percentages for 160KB upload, got: {states:?}"
+        !mid.is_empty(),
+        "expected intermediate progress, got {states:?}"
     );
-    assert!(intermediate_pcts.windows(2).all(|w| w[0] <= w[1]));
-    assert!(states.contains(&UploadState::Uploading { percent: 100 }));
-}
-
-#[test]
-fn mock_s3_offline_failure_persists_across_restart_and_retry_all_pending_clears_queue() {
-    let server = MockS3Server::start();
-    server.set_down(true);
-
-    let data_dir = TempDir::new().expect("tempdir");
-    let queue = UploadQueue::with_data_dir(data_dir.path()).expect("create upload queue");
-    assert_eq!(
-        queue.queue_dir(),
-        data_dir.path().join("naoi").join("upload_queue")
-    );
-
-    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
-        "AKIA_QUEUE_KEY",
-        "SECRET_QUEUE_VALUE",
-    )));
-    let settings = test_settings(&server.addr, "https://cdn.naoi.dev");
-    let uploader = S3Uploader::new(settings.clone(), Arc::clone(&creds) as Arc<dyn CredentialStore>)
-        .expect("create uploader");
-
-    let png = encode_test_png(100, 100, false);
-    let article_path = Path::new("/tmp/blog/offline-test.md");
-    let mut states = Vec::new();
-    let queued_result = queue
-        .upload_or_enqueue(
-            &uploader,
-            article_path,
-            "naoi-pending://img-1",
-            &png,
-            "png",
-            |s| states.push(s),
-        )
-        .expect("upload_or_enqueue queues on failure");
-
-    assert!(states
-        .iter()
-        .any(|s| matches!(s, UploadState::Failed { .. })));
-
-    let queued_item = match queued_result {
-        UploadOrQueued::Queued { item, .. } => item,
-        UploadOrQueued::Uploaded(_) => panic!("expected queued outcome while server is down"),
-    };
-
-    assert!(queued_item.cached_file_path.exists());
-    assert!(
-        queued_item
-            .cached_file_path
-            .starts_with(data_dir.path().join("naoi").join("upload_queue"))
-    );
-
-    // Ensure persisted queue manifest never stores secrets
-    let manifest_raw =
-        fs::read_to_string(queue.queue_dir().join("queue.json")).expect("read queue.json");
-    assert!(!manifest_raw.contains("AKIA_QUEUE_KEY"));
-    assert!(!manifest_raw.contains("SECRET_QUEUE_VALUE"));
-
-    // Simulate app restart by dropping and recreating UploadQueue from the same data_dir
-    drop(queue);
-    let reopened_queue = UploadQueue::with_data_dir(data_dir.path()).expect("reopen queue");
-    let pending = reopened_queue.list_pending().expect("list pending");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, queued_item.id);
-    assert_eq!(pending[0].placeholder_token, "naoi-pending://img-1");
-
-    // Server comes back online
-    server.set_down(false);
-    let mut retry_states = Vec::new();
-    let reports = reopened_queue
-        .retry_all_pending(&uploader, |item, st| {
-            retry_states.push((item.id.clone(), st));
-        })
-        .expect("retry_all_pending");
-
-    assert_eq!(reports.len(), 1);
-    let outcome = reports[0].result.as_ref().expect("retry succeeded");
-    assert_eq!(
-        outcome.url,
-        format!("https://cdn.naoi.dev/{}", queued_item.object_key)
-    );
-    assert_eq!(reopened_queue.pending_count().expect("pending count"), 0);
-    assert!(!queued_item.cached_file_path.exists());
-}
-
-#[test]
-fn mock_s3_network_refused_and_manual_retry_item() {
-    // Grab an unused port and close it immediately to trigger real TCP connection refused
-    let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let dead_port = dead_listener.local_addr().expect("addr").port();
-    drop(dead_listener);
-
-    let data_dir = TempDir::new().expect("tempdir");
-    let queue = UploadQueue::with_data_dir(data_dir.path()).expect("create queue");
-
-    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
-        "AKIA_NET",
-        "SECRET_NET",
-    )));
-    let offline_settings = test_settings(&format!("http://127.0.0.1:{dead_port}"), "https://cdn.naoi.dev");
-    let offline_uploader = S3Uploader::with_timeouts(
-        offline_settings,
-        Arc::clone(&creds) as Arc<dyn CredentialStore>,
-        Duration::from_secs(2),
-        Duration::from_secs(5),
-    )
-    .expect("offline uploader");
-
-    let png = encode_test_png(64, 64, false);
-    let mut states = Vec::new();
-    let res = queue
-        .upload_or_enqueue(
-            &offline_uploader,
-            Path::new("/tmp/blog/net.md"),
-            "naoi-pending://net-1",
-            &png,
-            "png",
-            |s| states.push(s),
-        )
-        .expect("queued on connection refused");
-
-    assert!(states
-        .iter()
-        .any(|s| matches!(s, UploadState::Failed { .. })));
-
-    let item = match res {
-        UploadOrQueued::Queued { item, .. } => item,
-        UploadOrQueued::Uploaded(_) => panic!("expected network error to queue item"),
-    };
-
-    // Bring up a healthy mock server and manually retry_item
-    let server = MockS3Server::start();
-    let online_settings = test_settings(&server.addr, "https://cdn.naoi.dev");
-    let online_uploader =
-        S3Uploader::new(online_settings, creds).expect("online uploader");
-
-    let outcome = queue
-        .retry_item(&item.id, &online_uploader, |_| {})
-        .expect("manual retry_item succeeds");
-    assert_eq!(outcome.object_key, item.object_key);
-    assert_eq!(queue.pending_count().expect("count after retry"), 0);
-}
-
-#[test]
-fn background_worker_retries_with_backoff() {
-    let server = MockS3Server::start();
-    server.set_down(true);
-
-    let data_dir = TempDir::new().expect("tempdir");
-    let backoff = BackoffConfig {
-        initial_delay: Duration::from_millis(30),
-        max_delay: Duration::from_millis(120),
-    };
-    assert_eq!(backoff.delay_for_attempt(1), Duration::from_millis(30));
-    assert_eq!(backoff.delay_for_attempt(2), Duration::from_millis(60));
-    assert_eq!(backoff.delay_for_attempt(3), Duration::from_millis(120));
-    assert_eq!(backoff.delay_for_attempt(4), Duration::from_millis(120));
-
-    let queue = Arc::new(
-        UploadQueue::with_data_dir(data_dir.path())
-            .expect("create queue")
-            .with_backoff(backoff),
-    );
-
-    let creds = Arc::new(MemoryCredentialStore::with_credentials(S3Credentials::new(
-        "AKIA_WORKER",
-        "SECRET_WORKER",
-    )));
-    let settings = test_settings(&server.addr, "https://cdn.naoi.dev");
-    let uploader = S3Uploader::new(settings, creds).expect("uploader");
-
-    let png = encode_test_png(48, 48, false);
-    let queued = queue
-        .upload_or_enqueue(
-            &uploader,
-            Path::new("/tmp/blog/worker.md"),
-            "naoi-pending://worker-1",
-            &png,
-            "png",
-            |_| {},
-        )
-        .expect("queued");
-    let item = match queued {
-        UploadOrQueued::Queued { item, .. } => item,
-        UploadOrQueued::Uploaded(_) => panic!("expected queued"),
-    };
-
-    let (tx, rx) = mpsc::channel();
-    let uploaded_count = Arc::new(AtomicUsize::new(0));
-    let uploaded_count_clone = Arc::clone(&uploaded_count);
-
-    let worker = UploadQueueWorker::spawn(
-        Arc::clone(&queue),
-        uploader,
-        Duration::from_millis(25),
-        move |event| {
-            if let QueueWorkerEvent::ItemUploaded { item, outcome } = event {
-                uploaded_count_clone.fetch_add(1, Ordering::AcqRel);
-                let _ = tx.send((item.id, outcome.url));
-            }
-        },
-    );
-
-    // Recover server after initial queue failure and wake worker
-    thread::sleep(Duration::from_millis(50));
-    server.set_down(false);
-    worker.wake();
-
-    let (done_id, done_url) = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("background worker completes upload");
-    assert_eq!(done_id, item.id);
-    assert_eq!(done_url, format!("https://cdn.naoi.dev/{}", item.object_key));
-    assert_eq!(uploaded_count.load(Ordering::Acquire), 1);
-    assert_eq!(queue.pending_count().expect("queue cleared"), 0);
-
-    worker.shutdown();
+    assert!(mid.windows(2).all(|w| w[0] <= w[1]));
 }

@@ -47,7 +47,7 @@ fn main() {
                     let first_frame = window.update(cx, |_, window, cx| {
                         window.refresh();
                         window.draw(cx).clear(cx);
-                        let _ = app.read(cx).char_count();
+                        let _ = app.read(cx).items().len();
                     });
 
                     if let Err(err) = first_frame {

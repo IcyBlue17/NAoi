@@ -45,7 +45,15 @@ pub fn version_from_release_url(url: &str) -> Option<String> {
 /// Asks GitHub which release is the latest, following the `releases/latest` redirect.
 pub fn latest_version() -> Result<String> {
     let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "20", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+        ])
         .arg(LATEST_RELEASE_URL)
         .stdin(Stdio::null())
         .output()
@@ -161,7 +169,12 @@ mod tests {
 
     #[test]
     fn script_supports_in_app_updates() {
-        for needle in ["NAOI_WAIT_PID", "NAOI_APP_PATH", "NAOI_RELAUNCH", READY_LINE] {
+        for needle in [
+            "NAOI_WAIT_PID",
+            "NAOI_APP_PATH",
+            "NAOI_RELAUNCH",
+            READY_LINE,
+        ] {
             assert!(INSTALL_SCRIPT.contains(needle), "{needle}");
         }
     }

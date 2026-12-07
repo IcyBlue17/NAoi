@@ -1,39 +1,18 @@
 {
-  "name": "纸",
+  "name": "Day",
   "mode": "Day",
   "colors": {
-    "bg_editor": "#FAF6EF",
-    "bg_surface": "#F2ECE1",
-    "bg_overlay": "#EFE7DA",
-    "bg_hover": "#E9DFCF",
-    "border": "#E3DACB",
-    "text": "#3B3530",
-    "text_muted": "#9A8F84",
-    "accent": "#C8743C",
-    "selection": "#C8743C2E",
-    "shadow_overlay": "#503C2814",
-    "alert_note": "#5E8C8A",
-    "alert_tip": "#6E8F6B",
-    "alert_important": "#C8743C",
-    "alert_warning": "#C98A3B",
-    "alert_caution": "#B8584A",
-    "diff_added": "#6E8F6B",
-    "diff_modified": "#C98A3B",
-    "diff_deleted": "#B8584A"
-  },
-  "typography": {
-    "ui_font_family": "JetBrains Mono",
-    "editor_font_family": "JetBrains Mono",
-    "cjk_fallback_fonts": [
-      "LXGW WenKai",
-      "霞鹜文楷",
-      "Source Han Serif SC",
-      "思源宋体",
-      "PingFang SC",
-      "Noto Sans CJK SC"
-    ],
-    "ui_font_size_px": 13.0,
-    "editor_font_size_px": 17.0,
-    "editor_line_height": 1.8
+    "bg": "#F5F6F8",
+    "bg_surface": "#FFFFFF",
+    "bg_hover": "#ECEEF2",
+    "border": "#DFE2E8",
+    "text": "#1E2329",
+    "text_muted": "#6A7280",
+    "accent": "#3567D6",
+    "accent_text": "#FFFFFF",
+    "selection": "#3567D61F",
+    "shadow_overlay": "#0F172A1A",
+    "success": "#2E7D5B",
+    "danger": "#C2413B"
   }
 }

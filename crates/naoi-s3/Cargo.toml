@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dirs.workspace = true
 hex.workspace = true
 image.workspace = true
 image-webp.workspace = true
@@ -15,9 +14,7 @@ keyring-core.workspace = true
 reqwest.workspace = true
 rusty-s3.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -28,3 +25,6 @@ windows-native-keyring-store.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
