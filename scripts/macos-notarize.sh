@@ -13,6 +13,17 @@ for name in APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_TEAM_ID; do
   fi
 done
 
+if grep -q "^TEAM_ID=\"${APPLE_TEAM_ID}\"\$" scripts/install-macos.sh; then
+  :
+else
+  MSG="TEAM_ID in scripts/install-macos.sh does not match APPLE_TEAM_ID; installs and in-app updates would reject this build"
+  if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+    echo "$MSG" >&2
+    exit 1
+  fi
+  echo "::warning::$MSG"
+fi
+
 DMG_PATH="$(ls dist/NAoi-*-macos-arm64.dmg | head -n 1)"
 DMG_NAME="$(basename "$DMG_PATH")"
 TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"

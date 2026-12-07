@@ -82,7 +82,10 @@ security find-certificate -a -Z -p "$KEYCHAIN_PATH" \
       /^SHA-1 hash:/ { keep = ($3 == want); next }
       keep { print }
     ' > "$CERT_PEM"
-openssl x509 -in "$CERT_PEM" -noout -subject -enddate
+openssl x509 -in "$CERT_PEM" -noout -subject -enddate -fingerprint -sha256
+# The certificate is public (it ships inside every signed build); printing it makes
+# the team and serial easy to read from the log.
+cat "$CERT_PEM"
 
 CERT_TEAM="$(openssl x509 -in "$CERT_PEM" -noout -subject -nameopt multiline \
   | awk -F'= ' '/organizationalUnitName/ { print $2; exit }' | tr -d ' ')"
