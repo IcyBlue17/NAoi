@@ -491,10 +491,13 @@ Windows 和 Linux 上 `Cmd` 对应 `Ctrl`（统一通过 `secondary-*` 绑定）
 ## 11. CI 与 macOS 打包
 
 - `.github/workflows/ci.yml` 在每次提交和 PR 时运行 `linux-check`（反 AI 腔与依赖许可检查、`clippy`、工作区测试、Xvfb 无头启动测试）以及 `macos-arm64-dmg`（仅构建 Apple Silicon `aarch64-apple-darwin` 发行包与 `.dmg` 镜像，推送 `v*` 标签时自动发布 GitHub Release）。
-- `scripts/package-macos-dmg.sh` 结合 `macos/Info.plist` 与 `assets/icons/NAoi.png` 生成 `NAoi.app` 和压缩 `.dmg`，固定包标识为 `io.github.icyblue17.naoi` 并绑定签名证书叶节点 SHA-1 指纹，避免 macOS 钥匙串权限在升级后失效；签名凭据仅保存在 GitHub Secrets（`MACOS_SIGNING_CERT_P12`、`MACOS_SIGNING_CERT_PASSWORD` 或可选 `APPLE_DEV_ID_*` 与公证凭据），不写入仓库。
-- 发版签名证书固定为一张自签证书 `NAoi Code Signing`，SHA-1 `6EA0A3B8DA57D0FB285074A2D912E7F068F31EBB`，写在 `ci.yml` 的 `NAOI_SIGNING_CERT_SHA1` 里。CI 导入证书后核对指纹，不一致直接失败，证书过期也失败，剩不到 180 天时给出警告。不要替换 `MACOS_SIGNING_CERT_P12`：换证书后指定要求跟着变，所有已安装用户的钥匙串授权会失效。确实要换时，同时改 `NAOI_SIGNING_CERT_SHA1` 和 `scripts/install-macos.sh` 里的 `PINNED_CERT_SHA1`。
-- 自签证书挡不住 Gatekeeper：浏览器下载的文件带隔离标记，每个新版本第一次打开都会被拦。`scripts/install-macos.sh` 用 `curl` 下载，不带隔离标记，校验 SHA-256 和证书指纹后装到 `/Applications`，README 里给出一行安装命令。彻底去掉拦截需要 Apple Developer ID 加公证，CI 已支持，配置 `APPLE_DEV_ID_*` 和 `APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD` 即可，但证书会因此换掉，用户需要重新授权一次钥匙串。
-
+- `scripts/package-macos-dmg.sh` 结合 `macos/Info.plist` 与 `assets/icons/NAoi.png` 生成 `NAoi.app` 和压缩 `.dmg`，固定包标识为 `io.github.icyblue17.naoi`，用 Developer ID Application 证书加 Hardened Runtime（`--options runtime`，权限清单 `macos/NAoi.entitlements` 为空）和时间戳签名。签好后用 `codesign --verify -R=<要求>` 核对：Apple 签发的 Developer ID 证书、团队 ID 等于 `APPLE_TEAM_ID`、包标识一致。
+- 指定要求用 codesign 默认生成的那条（Developer ID 锚点 + 团队 ID + 包标识），不钉证书指纹，所以证书续期或重新签发后钥匙串授权照常有效，只要团队不变。
+- 签名和公证凭据只放在 GitHub Secrets：`MACOS_CERT_P12`（Developer ID Application 证书加私钥导出的 .p12，base64）、`MACOS_CERT_PASSWORD`、`APPLE_TEAM_ID`，以及 App Store Connect API 密钥 `APPLE_API_KEY_P8`（.p8 文本或其 base64）、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID`（个人密钥可留空）。
+- `scripts/macos-import-cert.sh` 建临时钥匙串、补装 Developer ID 中间证书、导入 .p12，核对证书团队等于 `APPLE_TEAM_ID`，证书过期直接失败，剩不到 180 天时给出警告。
+- `scripts/macos-notarize.sh` 用 `notarytool submit --wait` 提交 DMG，无论成败都打印 `notarytool log`，未通过即失败；通过后 `stapler staple`（失败重试），再跑 `stapler validate`、`spctl` 评估 DMG 和其中的 `NAoi.app`，最后重算 `.sha256`。它还核对 `scripts/install-macos.sh` 里的 `TEAM_ID` 与 `APPLE_TEAM_ID` 一致。
+- `scripts/install-macos.sh`（也编译进应用做应用内更新）用 `codesign --verify --deep --strict -R=<要求>` 让 codesign 实际核对证书链和团队 ID，并用 `spctl` 确认已公证。不要改回在 `codesign -d -r-` 输出里 grep：那段文字是签名者自己写的指定要求，可以伪造。
+- 0.2.0 及更早版本用自签证书 `NAoi Code Signing`（SHA-1 `6EA0A3B8DA57D0FB285074A2D912E7F068F31EBB`），它们内置的更新脚本只认这张证书，无法应用内升级到 Developer ID 版本，需要手动安装一次。
 
 ---
 

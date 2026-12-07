@@ -6057,7 +6057,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6078,7 +6078,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-editor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-md"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "pulldown-cmark",
@@ -6107,7 +6107,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-remote"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6124,7 +6124,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-s3"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -6147,7 +6147,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "naoi-md",
@@ -6157,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6174,7 +6174,7 @@ dependencies = [
 
 [[package]]
 name = "naoi-theme"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gpui-kit",

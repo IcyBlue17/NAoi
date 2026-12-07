@@ -1,7 +1,7 @@
 // Self-update: looks up the latest GitHub Release and, on macOS, installs it.
 //
 // Installing runs scripts/install-macos.sh (compiled in), which downloads the DMG,
-// checks its checksum and the pinned release certificate, then prints
+// checks its checksum, the Developer ID signature and notarization, then prints
 // `NAOI_READY`. The app quits on that line; the script waits for it to exit,
 // replaces the bundle and opens the new version.
 

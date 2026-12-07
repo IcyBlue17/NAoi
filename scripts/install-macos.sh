@@ -4,8 +4,10 @@
 #   curl -fsSL https://raw.githubusercontent.com/IcyBlue17/NAoi/main/scripts/install-macos.sh | bash
 #
 # Files downloaded with curl carry no quarantine flag, so Gatekeeper does not ask
-# again after each update. The script checks the DMG checksum and that the app is
-# signed with the pinned NAoi release certificate before replacing anything.
+# again after each update. Before replacing anything the script checks the DMG
+# checksum, has codesign verify the app against NAoi's Developer ID requirement
+# (Apple-issued certificate, NAoi's team, NAoi's bundle id) and asks Gatekeeper
+# whether the app is notarized.
 #
 # The app's own updater runs this script with NAOI_APP_PATH (bundle to replace),
 # NAOI_WAIT_PID (the running app) and NAOI_RELAUNCH=1. Once the download is
@@ -13,7 +15,10 @@
 set -euo pipefail
 
 REPO="IcyBlue17/NAoi"
-PINNED_CERT_SHA1="6ea0a3b8da57d0fb285074a2d912e7f068f31ebb"
+# Apple Developer Team that signs NAoi releases. CI fails if it differs from APPLE_TEAM_ID.
+TEAM_ID="2VTXNMR2GL"
+BUNDLE_ID="io.github.icyblue17.naoi"
+REQUIREMENT="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"${TEAM_ID}\" and identifier \"${BUNDLE_ID}\""
 INSTALL_DIR="${NAOI_INSTALL_DIR:-/Applications}"
 
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
@@ -59,13 +64,19 @@ mkdir -p "$MOUNT_DIR"
 hdiutil attach "$WORK_DIR/$DMG_NAME" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
 
 APP_SRC="$MOUNT_DIR/NAoi.app"
-codesign --verify --deep --strict "$APP_SRC"
-REQ="$(codesign -d -r- "$APP_SRC" 2>&1 | tr 'A-F' 'a-f')"
-if printf '%s\n' "$REQ" | grep -q "certificate leaf = h\"${PINNED_CERT_SHA1}\""; then
-  echo "Signature OK (NAoi release certificate)"
+# codesign itself evaluates the requirement against the certificate chain, so a
+# signer cannot get past it by writing its own designated requirement.
+if codesign --verify --deep --strict -R="$REQUIREMENT" "$APP_SRC"; then
+  echo "Signature OK (NAoi Developer ID, team ${TEAM_ID})"
 else
-  echo "NAoi.app is not signed with the NAoi release certificate, not installing" >&2
-  printf '%s\n' "$REQ" >&2
+  echo "NAoi.app is not signed by the NAoi developer, not installing" >&2
+  exit 1
+fi
+if spctl --assess --type execute "$APP_SRC" 2>/dev/null; then
+  echo "Notarization OK"
+else
+  echo "NAoi.app is not notarized by Apple, not installing" >&2
+  spctl --assess --type execute --verbose=2 "$APP_SRC" >&2 || true
   exit 1
 fi
 
@@ -86,7 +97,7 @@ if [ -n "${NAOI_WAIT_PID:-}" ]; then
   fi
 elif pgrep -xq naoi-app; then
   echo "Quitting the running NAoi"
-  osascript -e 'tell application id "io.github.icyblue17.naoi" to quit' >/dev/null 2>&1 || true
+  osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     if pgrep -xq naoi-app; then
       sleep 1
