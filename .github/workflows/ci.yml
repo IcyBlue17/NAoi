@@ -78,11 +78,6 @@ jobs:
   macos-arm64-dmg:
     name: macOS arm64 DMG
     runs-on: macos-15
-    env:
-      # Every self-signed build must use this one certificate. The app's designated
-      # requirement pins it, so keychain access survives updates only while it stays
-      # the same. Changing it is a breaking change for every installed copy.
-      NAOI_SIGNING_CERT_SHA1: 6EA0A3B8DA57D0FB285074A2D912E7F068F31EBB
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -107,128 +102,47 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Import macOS signing certificate
+      - name: Import Developer ID certificate
         timeout-minutes: 5
         env:
-          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
-          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
-          APPLE_DEV_ID_P12: ${{ secrets.APPLE_DEV_ID_P12 }}
-          APPLE_DEV_ID_PASSWORD: ${{ secrets.APPLE_DEV_ID_PASSWORD }}
-          APPLE_DEV_ID_IDENTITY: ${{ secrets.APPLE_DEV_ID_IDENTITY }}
-        run: |
-          set -euo pipefail
-          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
-          P12_PATH="${RUNNER_TEMP}/signing.p12"
-
-          if [ -n "${APPLE_DEV_ID_P12:-}" ] && [ -n "${APPLE_DEV_ID_PASSWORD:-}" ] && [ -n "${APPLE_DEV_ID_IDENTITY:-}" ]; then
-            printf '%s' "$APPLE_DEV_ID_P12" | python3 -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))" > "$P12_PATH"
-            P12_PASS="$APPLE_DEV_ID_PASSWORD"
-            SIGNING_IDENTITY="$APPLE_DEV_ID_IDENTITY"
-            SIGNING_MODE="developer-id"
-          elif [ -n "${MACOS_SIGNING_CERT_P12:-}" ] && [ -n "${MACOS_SIGNING_CERT_PASSWORD:-}" ]; then
-            printf '%s' "$MACOS_SIGNING_CERT_P12" | python3 -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))" > "$P12_PATH"
-            P12_PASS="$MACOS_SIGNING_CERT_PASSWORD"
-            SIGNING_IDENTITY="NAoi Code Signing"
-            SIGNING_MODE="self-signed"
-          else
-            echo "missing signing certificate secrets" >&2
-            exit 1
-          fi
-
-          echo "Creating temporary keychain"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          echo "Importing PKCS12 identity"
-          security import "$P12_PATH" \
-            -k "$KEYCHAIN_PATH" \
-            -P "$P12_PASS" \
-            -f pkcs12 \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security
-
-          echo "Setting key partition list"
-          security set-key-partition-list \
-            -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" \
-            "$KEYCHAIN_PATH"
-
-          EXISTING_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
-          # shellcheck disable=SC2086
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
-          security find-identity -p codesigning "$KEYCHAIN_PATH"
-
-          rm -f "$P12_PATH"
-
-          CERT_PEM="${RUNNER_TEMP}/signing-cert.pem"
-          security find-certificate -c "$SIGNING_IDENTITY" -p "$KEYCHAIN_PATH" > "$CERT_PEM"
-          CERT_SHA1="$(openssl x509 -in "$CERT_PEM" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' | tr 'a-f' 'A-F')"
-          echo "Signing certificate SHA-1: $CERT_SHA1"
-          openssl x509 -in "$CERT_PEM" -noout -subject -enddate
-
-          if [ "$SIGNING_MODE" = "self-signed" ]; then
-            if [ "$CERT_SHA1" = "$NAOI_SIGNING_CERT_SHA1" ]; then
-              echo "certificate matches the pinned release certificate"
-            else
-              echo "signing certificate $CERT_SHA1 is not the pinned release certificate $NAOI_SIGNING_CERT_SHA1" >&2
-              echo "MACOS_SIGNING_CERT_P12 was replaced. Restore the original .p12 or update NAOI_SIGNING_CERT_SHA1 on purpose." >&2
-              exit 1
-            fi
-          fi
-
-          if openssl x509 -in "$CERT_PEM" -noout -checkend 0 >/dev/null; then
-            :
-          else
-            echo "signing certificate has expired" >&2
-            exit 1
-          fi
-          if openssl x509 -in "$CERT_PEM" -noout -checkend 15552000 >/dev/null; then
-            :
-          else
-            echo "::warning::signing certificate expires within 180 days"
-          fi
-          rm -f "$CERT_PEM"
-
-          {
-            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
-            echo "SIGNING_IDENTITY=$SIGNING_IDENTITY"
-            echo "SIGNING_MODE=$SIGNING_MODE"
-          } >> "$GITHUB_ENV"
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: ./scripts/macos-import-cert.sh
 
       - name: Build release binary for Apple Silicon
         run: cargo build --release --target aarch64-apple-darwin -p naoi-app
 
       - name: Package signed macOS arm64 DMG
         timeout-minutes: 5
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: ./scripts/package-macos-dmg.sh
 
-      - name: Notarize DMG if Apple Developer ID credentials are configured
+      - name: Notarize and staple DMG
+        timeout-minutes: 45
         env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: ./scripts/macos-notarize.sh
+
+      - name: Smoke test the signed app
+        continue-on-error: true
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          if [ "${SIGNING_MODE:-}" = "developer-id" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-            DMG_PATH="$(ls dist/NAoi-*-macos-arm64.dmg | head -n 1)"
-            xcrun notarytool submit "$DMG_PATH" \
-              --apple-id "$APPLE_ID" \
-              --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_APP_PASSWORD" \
-              --wait
-            xcrun stapler staple "$DMG_PATH"
-            DMG_NAME="$(basename "$DMG_PATH")"
-            (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
-          else
-            echo "skipping Apple notarization (Developer ID credentials not configured)"
-          fi
+          DMG_PATH="$(ls dist/NAoi-*-macos-arm64.dmg | head -n 1)"
+          MNT="$(mktemp -d)"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT" -quiet
+          trap 'hdiutil detach "$MNT" -quiet || true' EXIT
+          "$MNT/NAoi.app/Contents/MacOS/naoi-app" --smoke-test
 
       - name: Clean up temporary keychain
         if: always()
         run: |
-          rm -f "${RUNNER_TEMP}/signing.p12" "${RUNNER_TEMP}/signing-cert.pem"
+          rm -f "${RUNNER_TEMP}/signing.p12" "${RUNNER_TEMP}/AuthKey.p8"
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi

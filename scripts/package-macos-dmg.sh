@@ -44,8 +44,18 @@ fi
 
 BUILD_NUMBER="${NAOI_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
 BUNDLE_ID="io.github.icyblue17.naoi"
-SIGNING_IDENTITY="${SIGNING_IDENTITY:-NAoi Code Signing}"
-SIGNING_MODE="${SIGNING_MODE:-self-signed}"
+
+# SIGNING_IDENTITY is a Developer ID Application identity (name or SHA-1) and
+# APPLE_TEAM_ID its team. scripts/macos-import-cert.sh sets the first in CI.
+if [ -n "${SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+  :
+else
+  echo "SIGNING_IDENTITY and APPLE_TEAM_ID must be set" >&2
+  exit 1
+fi
+# What a genuine NAoi release satisfies: Apple-issued Developer ID certificate
+# for our team, with our bundle identifier. install-macos.sh checks the same.
+REQUIREMENT="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"${APPLE_TEAM_ID}\" and identifier \"${BUNDLE_ID}\""
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/naoi-pkg.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -77,67 +87,25 @@ sed -e "s/__VERSION__/${VERSION}/g" -e "s/__BUILD_NUMBER__/${BUILD_NUMBER}/g" \
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 plutil -lint "$APP_DIR/Contents/Info.plist"
 
-# Resolve leaf certificate SHA-1 hash from keychain
-if [ -n "${KEYCHAIN_PATH:-}" ]; then
-  CERT_SHA1="$(security find-certificate -c "$SIGNING_IDENTITY" -Z "$KEYCHAIN_PATH" | awk '/SHA-1 hash:/ { print $3; exit }')"
-else
-  CERT_SHA1="$(security find-certificate -c "$SIGNING_IDENTITY" -Z | awk '/SHA-1 hash:/ { print $3; exit }')"
-fi
+echo "Signing NAoi.app with Developer ID (hardened runtime)"
+codesign \
+  --force \
+  --timestamp \
+  --options runtime \
+  --entitlements "$ROOT_DIR/macos/NAoi.entitlements" \
+  ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
+  -s "$SIGNING_IDENTITY" \
+  --identifier "$BUNDLE_ID" \
+  "$APP_DIR"
 
-if [ "${#CERT_SHA1}" -eq 40 ]; then
+codesign --verify --deep --strict --verbose=2 -R="$REQUIREMENT" "$APP_DIR"
+codesign -d -r- "$APP_DIR"
+CODESIGN_INFO="$(codesign -dv "$APP_DIR" 2>&1)"
+if printf '%s\n' "$CODESIGN_INFO" | grep -q 'flags=0x10000(runtime)'; then
   :
 else
-  echo "could not find 40-char SHA-1 hash for signing identity: $SIGNING_IDENTITY" >&2
-  exit 1
-fi
-
-if [ -n "${NAOI_SIGNING_CERT_SHA1:-}" ] && [ "$SIGNING_MODE" = "self-signed" ]; then
-  if [ "$CERT_SHA1" = "$NAOI_SIGNING_CERT_SHA1" ]; then
-    :
-  else
-    echo "signing certificate $CERT_SHA1 does not match pinned $NAOI_SIGNING_CERT_SHA1" >&2
-    exit 1
-  fi
-fi
-
-echo "Signing NAoi.app with identity '$SIGNING_IDENTITY' (SHA-1: $CERT_SHA1, mode: $SIGNING_MODE)"
-
-if [ "$SIGNING_MODE" = "developer-id" ]; then
-  codesign \
-    --force \
-    --deep \
-    --timestamp \
-    --options runtime \
-    ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
-    -s "$CERT_SHA1" \
-    --identifier "$BUNDLE_ID" \
-    "$APP_DIR"
-else
-  codesign \
-    --force \
-    --deep \
-    --timestamp=none \
-    ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
-    -s "$CERT_SHA1" \
-    --identifier "$BUNDLE_ID" \
-    -r="designated => identifier \"$BUNDLE_ID\" and certificate leaf = H\"$CERT_SHA1\"" \
-    "$APP_DIR"
-fi
-
-codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-
-REQ_OUTPUT="$(codesign -d -r- "$APP_DIR" 2>&1)"
-printf '%s\n' "$REQ_OUTPUT"
-
-if printf '%s\n' "$REQ_OUTPUT" | grep -q 'certificate leaf'; then
-  :
-else
-  echo "designated requirement missing certificate leaf" >&2
-  exit 1
-fi
-
-if printf '%s\n' "$REQ_OUTPUT" | grep -q 'cdhash'; then
-  echo "designated requirement unexpectedly fell back to cdhash" >&2
+  echo "hardened runtime flag missing from the signature" >&2
+  printf '%s\n' "$CODESIGN_INFO" >&2
   exit 1
 fi
 
@@ -171,13 +139,10 @@ else
 fi
 
 # Sign and verify the DMG
-if [ "$SIGNING_MODE" = "developer-id" ]; then
-  codesign --force --timestamp ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$CERT_SHA1" "$DMG_PATH"
-else
-  codesign --force --timestamp=none ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} -s "$CERT_SHA1" "$DMG_PATH"
-fi
-
-codesign --verify --verbose=2 "$DMG_PATH"
+codesign --force --timestamp ${KEYCHAIN_PATH:+--keychain} ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} \
+  -s "$SIGNING_IDENTITY" "$DMG_PATH"
+codesign --verify --strict --verbose=2 \
+  -R="anchor apple generic and certificate leaf[subject.OU] = \"${APPLE_TEAM_ID}\"" "$DMG_PATH"
 
 (cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
 ls -lh "$DMG_PATH" "${DMG_PATH}.sha256"
